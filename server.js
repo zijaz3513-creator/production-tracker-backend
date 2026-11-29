@@ -317,7 +317,7 @@ const ROLE_PERMISSIONS = {
   // pause / finish / return. Each role is locked to its own kind server-side.
   handemb: ['getOrders', 'getOrder', 'getOrderByOrderNo', 'getOrderTimeline', 'getSamples', 'receiveSampleEmb', 'embReceive', 'embAssignWorker', 'embStart', 'embPause', 'embResume', 'embFinish', 'embReturn', 'handPartsList', 'handPartStart', 'handPartPause', 'handPartResume', 'handPartFinish', 'handSplit', 'handPartAdd', 'handPartReassign', 'handPartRemove'],
   driver: ['getOrder', 'getOrderByOrderNo', 'driverList', 'driverPickup'],
-  machemb: ['getOrders', 'getOrder', 'getOrderByOrderNo', 'getOrderTimeline', 'getSamples', 'receiveSampleEmb', 'embReceive', 'embReceiveBatch', 'embBatch', 'embStart', 'embPause', 'embResume', 'embFinish', 'embReturn'],
+  machemb: ['getOrders', 'getOrder', 'getOrderByOrderNo', 'getOrderTimeline', 'getSamples', 'receiveSampleEmb', 'embReceive', 'embReceiveBatch', 'embBatch', 'abdBatches', 'embStart', 'embPause', 'embResume', 'embFinish', 'embReturn'],
   designer: ['getSamples', 'addSample'],
   patternmaster: ['getSamples', 'assignSampleTailor', 'startSamplePattern', 'samplePmPause', 'samplePmResume', 'samplePmFinish'],
   samplemachemb: ['getSamples', 'receiveSampleEmb'],
@@ -328,7 +328,7 @@ const ROLE_PERMISSIONS = {
     'getOrders', 'handPartsList', 'getOrder', 'getOrderByOrderNo', 'getOrderTimeline', 'addOrder', 'updateOrderDetails', 'updateFabric', 'updateFabricDetails',
     'updateMachEmb', 'updateHandEmb', 'updateMaster', 'updateTailor',
     'masterStart', 'masterPause', 'masterResume', 'masterFinish', 'masterReturn',
-    'setEmbPerson', 'driverList', 'driverPickup', 'driverAssign', 'embAdminReceive', 'embBatch', 'fabricStockList', 'embExtraFabric', 'shopList', 'shopOrder', 'shopFulfil', 'shopComment', 'shopNote', 'shopTags', 'embReady', 'embMasterReceive', 'embAssignWorker',
+    'setEmbPerson', 'driverList', 'driverPickup', 'driverAssign', 'embAdminReceive', 'embBatch', 'abdBatches', 'embUndoFinish', 'fabricStockList', 'embExtraFabric', 'shopList', 'shopOrder', 'shopFulfil', 'shopComment', 'shopNote', 'shopTags', 'embReady', 'embMasterReceive', 'embAssignWorker',
     'markDone', 'undoMarkDone', 'updateUrgent', 'atelierJobsForLine',
     'getSamples', 'addSample', 'assignSampleTailor', 'assignSampleMaster',
     'markSampleDone', 'undoSampleDone', 'sendSampleEmb', 'receiveSampleEmb',
@@ -1486,6 +1486,8 @@ async function routeActionInner(action, params) {
     case 'embMasterReceive': return doEmbMasterReceive(params);
     case 'embReceiveBatch': return doEmbReceiveBatch(params);
     case 'embBatch': return doEmbBatch(params);
+    case 'abdBatches': return { success: true, batches: (await cfgGet('abd_batches')) || {} };
+    case 'embUndoFinish': return doEmbUndoFinish(params);
     case 'fabricStockList': return doFabricStockList(params);
     case 'embExtraFabric': return doEmbExtraFabric(params);
     case 'driverList': return doDriverList(params);
@@ -2259,7 +2261,28 @@ async function doEmbBatch(params) {
     }
     ok.push({ row, value: last.value || null });
   }));
+  // pieces started together form one batch (Abdullah's page shows each batch as its own card)
+  if (op === 'start' && ok.length) {
+    try {
+      const b = (await cfgGet('abd_batches')) || {}, id = String(Date.now()), old = Date.now() - 60 * 86400000;
+      Object.keys(b).forEach(k => { if (Number(b[k]) < old) delete b[k]; });
+      ok.forEach(x => { if (!b[x.row] || ['TRANSIT', 'NEED', 'RED', 'RCVD'].indexOf(codeOf[x.row]) !== -1) b[x.row] = id; });
+      await cfgSet('abd_batches', b);
+    } catch (e) { console.error('abd batches:', e.message); }
+  }
   return { success: true, ok, failed };
+}
+// Admin: a piece was finished by mistake → back to "received, not started" (its batch link is cleared).
+async function doEmbUndoFinish(params) {
+  if (['admin', 'fulfillment'].indexOf((params.role || '').toString()) === -1) return { success: false, error: 'Only the admin can undo a finish.' };
+  const row = parseRow(params); if (!row) return { success: false, error: 'Invalid row.' };
+  const rec = await loadEmbRec(row); if (!rec) return { success: false, error: 'Order not found.' };
+  if (['DONE', 'GREEN'].indexOf(parseEmbValue(rec.machine_emb).code) === -1) return { success: false, error: 'This piece is not marked finished.' };
+  const value = 'RCVD|' + embStampNow();
+  await sbUpdate('orders', rec.id, { machine_emb: value });
+  try { const b = (await cfgGet('abd_batches')) || {}; if (b[row]) { delete b[row]; await cfgSet('abd_batches', b); } } catch (e) {}
+  logOrderEvent({ orderId: rec.id, orderNo: rec.order_no, sku: rec.sku }, 'embroidery', 'Finish undone by admin — back to received, not started', (params.authenticatedName || 'Admin').toString());
+  return { success: true, value };
 }
 
 // ---- Extra embroidered fabric that comes back from Abdullah → stock in the Fabric & SKU register ----
