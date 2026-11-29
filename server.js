@@ -1700,15 +1700,19 @@ async function doGetFabricInventory() {
     const j = await r.json();
     const stock = {};
     (j.fabrics || []).forEach(f => { stock[f.id] = f; });
-    const skus = {};
+    const skus = {}, missing = {};
+    const MISS_LABEL = { main: 'Main fabric', secondary: 'Secondary fabric', lining: 'Lining', piping: 'Piping', pleats: 'Pleats' };
     (j.skus || []).forEach(s => {
+      // Release 86: parts marked "no barcode" in FUSS (Fabric & SKU register update 37) - labels must not print
+      const miss = String(s.fabric_missing || '').split(',').filter(Boolean).map(k => MISS_LABEL[k] || k);
+      if (miss.length) missing[String(s.sku || '').toLowerCase().replace(/\s+/g, '')] = miss;
       const lines = (s.materials || []).filter(m => m.component === 'fabric' && m.fabric_id && stock[m.fabric_id]).map(m => {
         const f = stock[m.fabric_id];
         return { name: f.name || m.material || '', color: f.color_name || m.color_name || '', need: Number(m.quantity) || 0, stock: Number(f.stock) || 0, unit: f.unit || m.unit || 'm' };
       });
       skus[String(s.sku || '').toLowerCase().replace(/\s+/g, '')] = lines;
     });
-    const data = { success: true, configured: true, skus, fetchedAt: new Date().toISOString() };
+    const data = { success: true, configured: true, skus, missing, fetchedAt: new Date().toISOString() };
     _fabInvCache = { at: Date.now(), data };
     return data;
   } catch (e) {
