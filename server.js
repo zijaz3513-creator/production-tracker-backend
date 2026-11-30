@@ -1480,6 +1480,7 @@ async function routeActionInner(action, params) {
   switch (action) {
     case 'getOrders': return doGetOrders();
     case 'getFabricInventory': return doGetFabricInventory();
+    case 'shopProducts': return params.role === 'admin' ? doShopProducts(params) : { success: false, error: 'Not allowed.' };
     case 'getOrder': return doGetOrder(params);
     case 'getOrderByOrderNo': return doGetOrderByOrderNo(params);
     case 'getOrderTimeline': return doGetOrderTimeline(params);
@@ -1739,6 +1740,43 @@ async function doGetFabricInventory() {
   } catch (e) {
     return { success: true, configured: true, error: 'Could not read the Fabric register: ' + e.message, skus: {} };
   }
+}
+
+// ---- Release 89: ACTIVE Shopify products for FUSS (via the Fabric & SKU register, API key only) ----
+// products.json on the shop only lists products published to the Online Store channel; FUSS needs every
+// product whose status is ACTIVE (drafts and archived left out). Admin REST, 250 per page, cached 10 min.
+let _shopProdCache = { at: 0, data: null };
+async function doShopProducts(params) {
+  const store = SHOP_STORES.find(s => s.domain && s.token && !isDsh(s));
+  if (!store) return { success: false, error: 'No Shopify store set on the tracker (SHOPIFY_STORE_DOMAIN / SHOPIFY_ADMIN_TOKEN or SHOPIFY_STORES).' };
+  if (_shopProdCache.data && Date.now() - _shopProdCache.at < 600000 && !params.refresh) return _shopProdCache.data;
+  const fields = 'id,handle,title,product_type,tags,body_html,images,variants,options,updated_at,published_at,status';
+  let url = `https://${store.domain}/admin/api/${SHOPIFY_API_VERSION}/products.json?status=active&limit=250&fields=${fields}`;
+  const out = [];
+  for (let page = 0; url && page < 20; page++) {
+    let r;
+    for (let tries = 0; tries < 4; tries++) {
+      r = await fetch(url, { headers: { 'X-Shopify-Access-Token': store.token, Accept: 'application/json' } });
+      if (r.status !== 429) break;
+      await new Promise(res => setTimeout(res, 2000 * (tries + 1)));
+    }
+    if (!r.ok) return { success: false, error: 'Shopify answered HTTP ' + r.status + (r.status === 403 ? ' (the admin token needs read_products)' : '') };
+    const j = await r.json();
+    (j.products || []).forEach(p => out.push({
+      handle: p.handle, title: p.title, product_type: p.product_type || '', status: p.status,
+      tags: String(p.tags || '').split(',').map(t => t.trim()).filter(Boolean),
+      body_html: String(p.body_html || '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 700),
+      updated_at: p.updated_at, published: !!p.published_at,
+      images: (p.images || []).slice(0, 8).map(i => ({ src: i.src })),
+      variants: (p.variants || []).map(v => ({ sku: v.sku || '', barcode: v.barcode || '', option1: v.option1, option2: v.option2, option3: v.option3 }))
+    }));
+    const link = r.headers.get('link') || '';
+    const m = link.match(/<([^>]+)>;\s*rel="next"/);
+    url = m ? m[1] : null;
+  }
+  const data = { success: true, store: store.name, count: out.length, products: out, fetchedAt: new Date().toISOString() };
+  _shopProdCache = { at: Date.now(), data };
+  return data;
 }
 
 async function doGetOrders() {
