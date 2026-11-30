@@ -1728,7 +1728,10 @@ async function doGetFabricInventory() {
       // Release 86: parts marked "no barcode" in FUSS (Fabric & SKU register update 37) - labels must not print
       const miss = String(s.fabric_missing || '').split(',').filter(Boolean).map(k => MISS_LABEL[k] || k);
       if (miss.length) missing[String(s.sku || '').toLowerCase().replace(/\s+/g, '')] = miss;
-      const lines = (s.materials || []).filter(m => m.component === 'fabric' && m.fabric_id && stock[m.fabric_id]).map(m => {
+      // Release 90: a part marked "no barcode" (FUSS Pending) is not decided yet - do not show the old register line's stock for it
+      const missRaw = String(s.fabric_missing || '').split(',').filter(Boolean);
+      const lines = (s.materials || []).filter(m => m.component === 'fabric').filter((m, i) => !(i === 0 ? missRaw.includes('main') : missRaw.includes('secondary')))
+        .filter(m => m.fabric_id && stock[m.fabric_id]).map(m => {
         const f = stock[m.fabric_id];
         return { id: Number(f.id), code: f.code || '', name: f.name || m.material || '', color: f.color_name || m.color_name || '', need: Number(m.quantity) || 0, stock: Number(f.stock) || 0, unit: f.unit || m.unit || 'm', alts: altsOf(f) };
       });
