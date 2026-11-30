@@ -328,7 +328,7 @@ const ROLE_PERMISSIONS = {
     'getOrders', 'handPartsList', 'getOrder', 'getOrderByOrderNo', 'getOrderTimeline', 'addOrder', 'updateOrderDetails', 'updateFabric', 'updateFabricDetails',
     'updateMachEmb', 'updateHandEmb', 'updateMaster', 'updateTailor',
     'masterStart', 'masterPause', 'masterResume', 'masterFinish', 'masterReturn',
-    'setEmbPerson', 'driverList', 'driverPickup', 'driverAssign', 'embAdminReceive', 'embBatch', 'abdBatches', 'embUndoFinish', 'fabricStockList', 'embExtraFabric', 'shopList', 'shopOrder', 'shopFulfil', 'shopComment', 'shopNote', 'shopTags', 'embReady', 'embMasterReceive', 'embAssignWorker',
+    'setEmbPerson', 'driverList', 'driverPickup', 'driverAssign', 'embAdminReceive', 'embBatch', 'abdBatches', 'embUndoFinish', 'fabricStockList', 'embExtraFabric', 'shopList', 'shopOrder', 'shopFulfil', 'shopComment', 'shopNote', 'shopTags', 'shopEmail', 'embReady', 'embMasterReceive', 'embAssignWorker',
     'markDone', 'undoMarkDone', 'updateUrgent', 'atelierJobsForLine',
     'getSamples', 'addSample', 'assignSampleTailor', 'assignSampleMaster',
     'markSampleDone', 'undoSampleDone', 'sendSampleEmb', 'receiveSampleEmb',
@@ -1085,7 +1085,7 @@ async function doShopOrder(params) {
   if (isDsh(st)) {
     const raw = await dshFetch('GET', '/api/orders/' + encodeURIComponent(id));
     const o = dshSlim(raw, st);
-    o.events = (raw.timeline || []).filter(e => e.type !== 'production').map(e => ({ at: e.createdAt, text: String(e.message || '').replace(/<[^>]+>/g, ''), who: e.by || '', src: DSH.name }));
+    o.events = (raw.timeline || []).filter(e => e.type !== 'production').map(e => ({ at: e.createdAt, text: String(e.message || '').replace(/<[^>]+>/g, ''), who: e.by || '', src: DSH.name, emailRef: e.type === 'email' ? String((e.meta && e.meta.emailId) || (/^Email sent to /.test(e.message || '') && e._id) || '') : '' }));
     o.fulfillmentOrders = [];
     let trkRows = [], trkEvents = [];
     const rowIds = o.trkRows.map(r => Number(r.row) - 2).filter(n => n > 0);
@@ -1189,6 +1189,18 @@ async function doShopComment(params) {
   logOrderEvent({ orderNo: no }, 'comment', text, who);
   pushShopifyUpdate(no, `Comment (${who}): ${text}`);
   return { success: true };
+}
+// Release 87: "View email" — the email the shop sent the customer (order confirmation, shipped…), read from Dousideh.
+async function doShopEmail(params) {
+  const st = shopStore((params.store || '').toString()); if (!st) return { success: false, error: 'Shopify is not configured.' };
+  const id = (params.id || '').toString(), ref = (params.ref || '').toString();
+  if (!id || !/^[0-9a-f]{24}$/i.test(ref)) return { success: false, error: 'Missing email.' };
+  if (!isDsh(st) || !DSH_SECRET) return { success: false, error: 'Emails can be opened for ' + DSH.name + ' orders only.' };
+  try {
+    const j = await dshFetch('GET', '/api/orders/' + encodeURIComponent(id) + '/emails/' + ref);
+    const m = (j && j.email) || {};
+    return { success: true, email: { to: m.to || '', subject: m.subject || '', html: String(m.html || ''), sentAt: m.sentAt || null, rebuilt: !!m.rebuilt } };
+  } catch (e) { return { success: false, error: /update-98/.test(e.message) ? DSH.name + ' needs its update-100 or newer to show emails' : e.message }; }
 }
 async function doShopNote(params) {
   const st = shopStore((params.store || '').toString()); if (!st) return { success: false, error: 'Shopify is not configured.' };
@@ -1501,6 +1513,7 @@ async function routeActionInner(action, params) {
     case 'shopComment': return doShopComment(params);
     case 'shopNote': return doShopNote(params);
     case 'shopTags': return doShopTags(params);
+    case 'shopEmail': return doShopEmail(params);
     case 'staffReveal': return doStaffReveal(params);
     case 'setNotifyAll': return doSetNotifyAll(params);
     case 'setNotifyOne': return doSetNotifyOne(params);
