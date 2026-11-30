@@ -1713,6 +1713,14 @@ async function doGetFabricInventory() {
     const j = await r.json();
     const stock = {};
     (j.fabrics || []).forEach(f => { stock[f.id] = f; });
+    // Release 88: alternative fabrics (Fabric & SKU register update 38: fabrics.parent_id). Items the tracker made for
+    // extra embroidered fabric are never offered as alternatives.
+    const isEmb = f => /^extra embroidered fabric back from abdullah/i.test(String(f.notes || '').trim());
+    const altOut = f => ({ id: Number(f.id), code: f.code || '', name: f.name || '', color: f.color_name || '', stock: Number(f.stock) || 0, unit: f.unit || 'm', main: !f.parent_id });
+    const altsOf = f => {
+      const mainId = f.parent_id && stock[f.parent_id] ? Number(f.parent_id) : Number(f.id);
+      return (j.fabrics || []).filter(x => !isEmb(x) && Number(x.id) !== Number(f.id) && (Number(x.id) === mainId || Number(x.parent_id) === mainId)).map(altOut);
+    };
     const skus = {}, missing = {};
     const MISS_LABEL = { main: 'Main fabric', secondary: 'Secondary fabric', lining: 'Lining', piping: 'Piping', pleats: 'Pleats' };
     (j.skus || []).forEach(s => {
@@ -1721,7 +1729,7 @@ async function doGetFabricInventory() {
       if (miss.length) missing[String(s.sku || '').toLowerCase().replace(/\s+/g, '')] = miss;
       const lines = (s.materials || []).filter(m => m.component === 'fabric' && m.fabric_id && stock[m.fabric_id]).map(m => {
         const f = stock[m.fabric_id];
-        return { name: f.name || m.material || '', color: f.color_name || m.color_name || '', need: Number(m.quantity) || 0, stock: Number(f.stock) || 0, unit: f.unit || m.unit || 'm' };
+        return { id: Number(f.id), code: f.code || '', name: f.name || m.material || '', color: f.color_name || m.color_name || '', need: Number(m.quantity) || 0, stock: Number(f.stock) || 0, unit: f.unit || m.unit || 'm', alts: altsOf(f) };
       });
       skus[String(s.sku || '').toLowerCase().replace(/\s+/g, '')] = lines;
     });
