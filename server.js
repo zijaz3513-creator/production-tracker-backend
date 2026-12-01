@@ -1336,7 +1336,7 @@ function checkPermission(action, role) {
   if (!action) return { success: false, error: 'Missing action.' };
   if (!role) return { success: false, error: 'Missing role — please log in again.' };
   if (action === 'pushInfo' || action === 'pushSubscribe' || action === 'pushUnsubscribe') return null;
-  if (action === 'getOrders' || action === 'getFabricInventory' || action === 'getSamples' || action === 'getSkuImages' || action === 'getSkuImage') return role === 'driver' ? { success: false, error: 'Not allowed.' } : null;
+  if (action === 'getOrders' || action === 'getFabricInventory' || action === 'rmdStock' || action === 'getSamples' || action === 'getSkuImages' || action === 'getSkuImage') return role === 'driver' ? { success: false, error: 'Not allowed.' } : null;
   if (role === 'admin') return null;
 
   const allowed = ROLE_PERMISSIONS[role];
@@ -1481,6 +1481,7 @@ async function routeActionInner(action, params) {
     case 'getOrders': return doGetOrders();
     case 'getFabricInventory': return doGetFabricInventory();
     case 'shopProducts': return params.role === 'admin' ? doShopProducts(params) : { success: false, error: 'Not allowed.' };
+    case 'rmdStock': return doRmdStock(params);
     case 'getOrder': return doGetOrder(params);
     case 'getOrderByOrderNo': return doGetOrderByOrderNo(params);
     case 'getOrderTimeline': return doGetOrderTimeline(params);
@@ -1773,7 +1774,7 @@ async function doShopProducts(params) {
       body_html: String(p.body_html || '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 700),
       updated_at: p.updated_at, published: !!p.published_at,
       images: (p.images || []).slice(0, 8).map(i => ({ src: i.src })),
-      variants: (p.variants || []).map(v => ({ sku: v.sku || '', barcode: v.barcode || '', option1: v.option1, option2: v.option2, option3: v.option3 }))
+      variants: (p.variants || []).map(v => ({ sku: v.sku || '', barcode: v.barcode || '', option1: v.option1, option2: v.option2, option3: v.option3, qty: Number(v.inventory_quantity) || 0 }))
     }));
     const link = r.headers.get('link') || '';
     const m = link.match(/<([^>]+)>;\s*rel="next"/);
@@ -1782,6 +1783,25 @@ async function doShopProducts(params) {
   const data = { success: true, store: store.name, count: out.length, products: out, fetchedAt: new Date().toISOString() };
   _shopProdCache = { at: Date.now(), data };
   return data;
+}
+
+// Release 95: ready-made stock (RMD) per base SKU from the Shopify stock (all locations) of the ACTIVE products:
+// { base SKU: [{ size, length, qty, sku }] } for variants with stock > 0. Uses the shopProducts list (cached 10 min).
+const RMD_SIZE = /^(xxs|xs|s|m|l|xl|xxl|xxxl|s\s*\/?\s*m|l\s*\/?\s*xl|free(\s*size)?|one\s*size)$/i;
+async function doRmdStock(params) {
+  const d = await doShopProducts({ refresh: params && params.refresh });
+  if (!d.success) return d;
+  const map = {};
+  (d.products || []).forEach(p => (p.variants || []).forEach(v => {
+    if (!(v.qty > 0)) return;
+    const opts = [v.option1, v.option2, v.option3].map(x => String(x == null ? '' : x).trim()).filter(Boolean);
+    const size = opts.find(o => RMD_SIZE.test(o)) || '';
+    const lenO = opts.find(o => /^\d{2}(\.\d+)?$/.test(o) && +o >= 40 && +o <= 70);
+    const base = (String(v.sku || '').split(/[-_\s\/]+/)[0] || p.handle || '').toLowerCase();
+    if (!base) return;
+    (map[base] = map[base] || []).push({ size, length: lenO ? +lenO : null, qty: v.qty, sku: v.sku || '' });
+  }));
+  return { success: true, stock: map, fetchedAt: d.fetchedAt };
 }
 
 async function doGetOrders() {
