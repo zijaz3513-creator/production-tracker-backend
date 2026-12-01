@@ -294,7 +294,7 @@ const MAX_FABRIC_SLOTS = 6;
 
 // Which actions each role may call. Admin bypasses this check entirely.
 const ROLE_PERMISSIONS = {
-  inventory: ['getOrders', 'handPartsList', 'getOrder', 'getOrderByOrderNo', 'getOrderTimeline', 'updateOrderDetails', 'updateFabric', 'updateFabricDetails', 'updateMachEmb', 'updateHandEmb', 'markDone'],
+  inventory: ['getOrders', 'handPartsList', 'getOrder', 'getOrderByOrderNo', 'getOrderTimeline', 'updateOrderDetails', 'updateFabric', 'updateFabricDetails', 'setSkuFabric', 'fabricStockList', 'updateMachEmb', 'updateHandEmb', 'markDone'],
   master: ['getOrders', 'handPartsList', 'getOrder', 'getOrderByOrderNo', 'getOrderTimeline', 'updateTailor', 'sendOrderEmb', 'embReady', 'embMasterReceive', 'masterStart', 'masterPause', 'masterResume', 'masterFinish'], // masters can no longer return / reject — only QC rejects
   tailor: [
     'getOrders', 'getOrder', 'getOrderByOrderNo', 'getOrderTimeline', 'markDone', 'sendOrderEmb', 'getSamples', 'markSampleDone', 'sendSampleEmb',
@@ -325,7 +325,7 @@ const ROLE_PERMISSIONS = {
   // Same access as Admin, except it cannot delete orders/samples or remove
   // staff — those three stay Admin-only.
   fulfillment: [
-    'getOrders', 'handPartsList', 'getOrder', 'getOrderByOrderNo', 'getOrderTimeline', 'addOrder', 'updateOrderDetails', 'updateFabric', 'updateFabricDetails',
+    'getOrders', 'handPartsList', 'getOrder', 'getOrderByOrderNo', 'getOrderTimeline', 'addOrder', 'updateOrderDetails', 'updateFabric', 'updateFabricDetails', 'setSkuFabric',
     'updateMachEmb', 'updateHandEmb', 'updateMaster', 'updateTailor',
     'masterStart', 'masterPause', 'masterResume', 'masterFinish', 'masterReturn',
     'setEmbPerson', 'driverList', 'driverPickup', 'driverAssign', 'embAdminReceive', 'embBatch', 'abdBatches', 'embUndoFinish', 'fabricStockList', 'embExtraFabric', 'shopList', 'shopOrder', 'shopFulfil', 'shopComment', 'shopNote', 'shopTags', 'shopEmail', 'embReady', 'embMasterReceive', 'embAssignWorker',
@@ -1502,6 +1502,7 @@ async function routeActionInner(action, params) {
     case 'abdBatches': return { success: true, batches: (await cfgGet('abd_batches')) || {} };
     case 'embUndoFinish': return doEmbUndoFinish(params);
     case 'fabricStockList': return doFabricStockList(params);
+    case 'setSkuFabric': return doSetSkuFabric(params);
     case 'embExtraFabric': return doEmbExtraFabric(params);
     case 'driverList': return doDriverList(params);
     case 'driverPickup': return doDriverPickup(params);
@@ -2362,6 +2363,22 @@ async function fabRegCall(method, query, body) {
     if (!r.ok || !j || j.error) throw new Error((j && j.error) || ('HTTP ' + r.status));
     return j;
   } finally { clearTimeout(t); }
+}
+// Release 91: put a register stock item (by code / QR no.) on a part of the order's SKU sheet in the Fabric & SKU register.
+// FUSS reads the register, so the item shows the fabric there too (register update 40: skus/set_part).
+async function doSetSkuFabric(params) {
+  const raw = String(params.sku || '').trim(); if (!raw) return { success: false, error: 'This order has no SKU.' };
+  const p0 = raw.split(/[-_\s\/]+/)[0]; const sku = /^\d+[a-z]?$/i.test(p0) ? p0 : raw;          // 981-M-55 -> 981 (base SKU sheet)
+  const part = ['main', 'secondary', 'lining', 'piping'].includes(params.part) ? params.part : 'main';
+  const code = String(params.code || '').trim(); if (!code) return { success: false, error: 'Type the register code or QR no. of the fabric.' };
+  const who = (params.authenticatedName || params.role || '').toString();
+  try {
+    const j = await fabRegCall('POST', { resource: 'skus', action: 'set_part' }, { sku, part, code, metres: Number(params.metres) || undefined, by: who });
+    _fabInvCache = { at: 0, data: null };                                       // show it in Fabric Inventory at once
+    if (params.row) { const rec = (await sbFetch('GET', `orders?id=eq.${parseInt(params.row, 10) - 2}&select=id,order_no,sku`) || [])[0];
+      if (rec) logOrderEvent({ orderId: rec.id, orderNo: rec.order_no, sku: rec.sku }, 'fabric', `Register fabric for SKU ${sku} (${part}): ${j.fabric.code || 'QR #' + j.fabric.id} ${j.fabric.name} ${j.fabric.color || ''} · ${j.metres} m`, who); }
+    return { success: true, sku, part, fabric: j.fabric, metres: j.metres };
+  } catch (e) { return { success: false, error: 'Fabric & SKU register: ' + e.message }; }
 }
 async function doFabricStockList() {
   try {
