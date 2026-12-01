@@ -1603,6 +1603,7 @@ async function routeActionInner(action, params) {
     case 'atelierMechanicCallsList': return doAtelierMechanicCallsList();
     case 'atelierMechanicResolve': return doAtelierMechanicResolve(params);
     case 'atelierPayrollReport': return doAtelierPayrollReport();
+    case 'atelierPiecePay': return doAtelierPiecePay(params);
     case 'atelierFindPendingByCode': return doAtelierFindPendingByCode(params);
     case 'atelierJobsForLine': return doAtelierJobsForLine(params);
     case 'atelierCancelJob': return doAtelierCancelJob(params);
@@ -4869,6 +4870,34 @@ async function doAtelierSetTypeDefault(params) {
 }
 
 // ---- Payroll (monthly) ----
+// Release 94: piece pay for a date range - every QC-approved piece + every finished sample
+// (sample jobs are approved when the tailor finishes). Abaya = 1.500 KD per piece, everything else 1.000 KD.
+const PIECE_RATE_ABAYA = 1.5, PIECE_RATE_OTHER = 1;
+async function doAtelierPiecePay(params) {
+  const ok = d => /^\d{4}-\d{2}-\d{2}$/.test(String(d || ''));
+  const kwToday = new Date(Date.now() + 3 * 3600000).toISOString().slice(0, 10);
+  const from = ok(params.from) ? params.from : kwToday.slice(0, 8) + '01', to = ok(params.to) ? params.to : kwToday;
+  const fromIso = new Date(from + 'T00:00:00+03:00').toISOString(), toIso = new Date(new Date(to + 'T00:00:00+03:00').getTime() + 86400000).toISOString();
+  const tailor = String(params.tailor || '').trim();
+  const all = []; let offset = 0;
+  while (true) {
+    const page = (await sbFetch('GET', `atelier_jobs?status=eq.approved&approved_at=gte.${encodeURIComponent(fromIso)}&approved_at=lt.${encodeURIComponent(toIso)}` +
+      (tailor ? `&tailor=eq.${encodeURIComponent(tailor)}` : '') + `&select=id,tailor,order_no,sku,garment_type,qty,approved_at,approved_by&order=approved_at.asc&limit=1000&offset=${offset}`)) || [];
+    all.push(...page); if (page.length < 1000) break; offset += 1000;
+  }
+  const isAbaya = g => /abaya/i.test(String(g || ''));
+  const byT = {}, pieces = [];
+  all.forEach(j => {
+    const qty = Number(j.qty) || 1, sample = isSampleJob(j), ab = isAbaya(j.garment_type), rate = ab ? PIECE_RATE_ABAYA : PIECE_RATE_OTHER;
+    const b = byT[j.tailor] || (byT[j.tailor] = { tailor: j.tailor, abaya: 0, other: 0, samples: 0, pieces: 0, pay: 0 });
+    if (ab) b.abaya += qty; else b.other += qty; if (sample) b.samples += qty; b.pieces += qty; b.pay += qty * rate;
+    if (tailor) pieces.push({ orderNo: j.order_no, sku: j.sku, garmentType: j.garment_type || '', qty, sample, rate, amount: +(qty * rate).toFixed(3), approvedAt: j.approved_at });
+  });
+  const rows = Object.values(byT).map(b => Object.assign(b, { pay: +b.pay.toFixed(3) })).sort((a, b) => b.pay - a.pay || a.tailor.localeCompare(b.tailor));
+  const total = rows.reduce((a, r) => ({ pieces: a.pieces + r.pieces, pay: +(a.pay + r.pay).toFixed(3) }), { pieces: 0, pay: 0 });
+  return { success: true, from, to, tailor, rates: { abaya: PIECE_RATE_ABAYA, other: PIECE_RATE_OTHER }, rows, total, pieces };
+}
+
 async function doAtelierPayrollReport() {
   const jobs = (await sbFetch('GET', `atelier_jobs?created_at=gte.${atelierMonthStartIso()}&select=*`)) || [];
   const settings = await getAtelierSettings();
