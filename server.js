@@ -1336,7 +1336,7 @@ function checkPermission(action, role) {
   if (!action) return { success: false, error: 'Missing action.' };
   if (!role) return { success: false, error: 'Missing role — please log in again.' };
   if (action === 'pushInfo' || action === 'pushSubscribe' || action === 'pushUnsubscribe') return null;
-  if (action === 'getOrders' || action === 'getFabricInventory' || action === 'rmdStock' || action === 'getSamples' || action === 'getSkuImages' || action === 'getSkuImage') return role === 'driver' ? { success: false, error: 'Not allowed.' } : null;
+  if (action === 'getOrders' || action === 'getFabricInventory' || action === 'rmdStock' || action === 'rmdWhere' || action === 'getSamples' || action === 'getSkuImages' || action === 'getSkuImage') return role === 'driver' ? { success: false, error: 'Not allowed.' } : null;
   if (role === 'admin') return null;
 
   const allowed = ROLE_PERMISSIONS[role];
@@ -1482,6 +1482,7 @@ async function routeActionInner(action, params) {
     case 'getFabricInventory': return doGetFabricInventory();
     case 'shopProducts': return params.role === 'admin' ? doShopProducts(params) : { success: false, error: 'Not allowed.' };
     case 'rmdStock': return doRmdStock(params);
+    case 'rmdWhere': return doRmdWhere(params);
     case 'getOrder': return doGetOrder(params);
     case 'getOrderByOrderNo': return doGetOrderByOrderNo(params);
     case 'getOrderTimeline': return doGetOrderTimeline(params);
@@ -1774,7 +1775,7 @@ async function doShopProducts(params) {
       body_html: String(p.body_html || '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 700),
       updated_at: p.updated_at, published: !!p.published_at,
       images: (p.images || []).slice(0, 8).map(i => ({ src: i.src })),
-      variants: (p.variants || []).map(v => ({ sku: v.sku || '', barcode: v.barcode || '', option1: v.option1, option2: v.option2, option3: v.option3, qty: Number(v.inventory_quantity) || 0 }))
+      variants: (p.variants || []).map(v => ({ sku: v.sku || '', barcode: v.barcode || '', option1: v.option1, option2: v.option2, option3: v.option3, qty: Number(v.inventory_quantity) || 0, inv: v.inventory_item_id || null }))
     }));
     const link = r.headers.get('link') || '';
     const m = link.match(/<([^>]+)>;\s*rel="next"/);
@@ -1802,6 +1803,40 @@ async function doRmdStock(params) {
     (map[base] = map[base] || []).push({ size, length: lenO ? +lenO : null, qty: v.qty, sku: v.sku || '' });
   }));
   return { success: true, stock: map, fetchedAt: d.fetchedAt };
+}
+
+// Release 96: where the ready-made pieces of one base SKU are - Shopify stock per location (live, on click)
+let _shopLocCache = { at: 0, map: null };
+async function doRmdWhere(params) {
+  const store = SHOP_STORES.find(s => s.domain && s.token && !isDsh(s));
+  if (!store) return { success: false, error: 'No Shopify store set on the tracker.' };
+  const base = String(params.sku || '').trim().split(/[-_\s\/]+/)[0].toLowerCase(); if (!base) return { success: false, error: 'No SKU.' };
+  const d = await doShopProducts({}); if (!d.success) return d;
+  const vars = [];
+  (d.products || []).forEach(p => (p.variants || []).forEach(v => {
+    if ((String(v.sku || '').split(/[-_\s\/]+/)[0] || p.handle || '').toLowerCase() !== base || !v.inv) return;
+    const opts = [v.option1, v.option2, v.option3].map(x => String(x == null ? '' : x).trim()).filter(Boolean);
+    const lenO = opts.find(o => /^\d{2}(\.\d+)?$/.test(o) && +o >= 40 && +o <= 70);
+    vars.push({ inv: v.inv, sku: v.sku || '', size: opts.find(o => RMD_SIZE.test(o)) || '', length: lenO ? +lenO : null, title: p.title });
+  }));
+  if (!vars.length) return { success: true, sku: base, rows: [], note: 'No active Shopify product with this SKU.' };
+  const get = async path => { const r = await fetch(`https://${store.domain}/admin/api/${SHOPIFY_API_VERSION}/${path}`, { headers: { 'X-Shopify-Access-Token': store.token, Accept: 'application/json' } });
+    if (!r.ok) throw new Error('Shopify answered HTTP ' + r.status + (r.status === 403 ? ' - the admin token needs read_inventory and read_locations' : '')); return r.json(); };
+  try {
+    if (!_shopLocCache.map || Date.now() - _shopLocCache.at > 3600000) {
+      const j = await get('locations.json'); const map = {}; (j.locations || []).forEach(l => { map[l.id] = { name: l.name, active: l.active !== false, city: l.city || '' }; });
+      _shopLocCache = { at: Date.now(), map };
+    }
+    const byInv = {}; vars.forEach(v => { byInv[v.inv] = v; });
+    const ids = Object.keys(byInv), rows = [];
+    for (let i = 0; i < ids.length; i += 50) {
+      const j = await get('inventory_levels.json?limit=250&inventory_item_ids=' + ids.slice(i, i + 50).join(','));
+      (j.inventory_levels || []).forEach(l => { const v = byInv[l.inventory_item_id], loc = _shopLocCache.map[l.location_id] || { name: 'Location ' + l.location_id };
+        if (v && Number(l.available) > 0) rows.push({ location: loc.name, city: loc.city || '', sku: v.sku, size: v.size, length: v.length, qty: Number(l.available), title: v.title }); });
+    }
+    rows.sort((a, b) => a.location.localeCompare(b.location) || String(a.size).localeCompare(String(b.size)) || (a.length || 0) - (b.length || 0));
+    return { success: true, sku: base, rows, at: new Date().toISOString() };
+  } catch (e) { return { success: false, error: e.message }; }
 }
 
 async function doGetOrders() {
