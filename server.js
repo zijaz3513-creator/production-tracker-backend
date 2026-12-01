@@ -1336,7 +1336,7 @@ function checkPermission(action, role) {
   if (!action) return { success: false, error: 'Missing action.' };
   if (!role) return { success: false, error: 'Missing role — please log in again.' };
   if (action === 'pushInfo' || action === 'pushSubscribe' || action === 'pushUnsubscribe') return null;
-  if (action === 'getOrders' || action === 'getFabricInventory' || action === 'rmdStock' || action === 'rmdWhere' || action === 'getSamples' || action === 'getSkuImages' || action === 'getSkuImage') return role === 'driver' ? { success: false, error: 'Not allowed.' } : null;
+  if (action === 'getOrders' || action === 'getFabricInventory' || action === 'skuFabrics' || action === 'rmdStock' || action === 'rmdWhere' || action === 'getSamples' || action === 'getSkuImages' || action === 'getSkuImage') return role === 'driver' ? { success: false, error: 'Not allowed.' } : null;
   if (role === 'admin') return null;
 
   const allowed = ROLE_PERMISSIONS[role];
@@ -1482,6 +1482,7 @@ async function routeActionInner(action, params) {
     case 'getFabricInventory': return doGetFabricInventory();
     case 'shopProducts': return params.role === 'admin' ? doShopProducts(params) : { success: false, error: 'Not allowed.' };
     case 'rmdStock': return doRmdStock(params);
+    case 'skuFabrics': return doSkuFabrics(params);
     case 'rmdWhere': return doRmdWhere(params);
     case 'getOrder': return doGetOrder(params);
     case 'getOrderByOrderNo': return doGetOrderByOrderNo(params);
@@ -1707,6 +1708,7 @@ function buildOrderRowArray(rec, inQC, workMs, pausedReason) {
 // ---- Fabric inventory: reads stock + SKU fabric needs from the Fabric & SKU Register (read-only) ----
 // Set FABRIC_REGISTER_URL on Render, e.g. https://yourdomain.com/fab/api.php
 let _fabInvCache = { at: 0, data: null };
+let _fabRegRaw = null;
 async function doGetFabricInventory() {
   const base = (process.env.FABRIC_REGISTER_URL || 'https://hakayah.com/fab/api.php').trim();
   if (!base) return { success: true, configured: false, skus: {} };
@@ -1742,6 +1744,7 @@ async function doGetFabricInventory() {
       skus[String(s.sku || '').toLowerCase().replace(/\s+/g, '')] = lines;
     });
     const data = { success: true, configured: true, skus, missing, fetchedAt: new Date().toISOString() };
+    _fabRegRaw = j;   // Release 97: kept for skuFabrics
     _fabInvCache = { at: Date.now(), data };
     return data;
   } catch (e) {
@@ -1837,6 +1840,35 @@ async function doRmdWhere(params) {
     rows.sort((a, b) => a.location.localeCompare(b.location) || String(a.size).localeCompare(String(b.size)) || (a.length || 0) - (b.length || 0));
     return { success: true, sku: base, rows, at: new Date().toISOString() };
   } catch (e) { return { success: false, error: e.message }; }
+}
+
+// Release 97: every material on a SKU's sheet in the Fabric & SKU register, with the stock item's code / QR no. / fabric type
+async function doSkuFabrics(params) {
+  const inv = await doGetFabricInventory();
+  if (!_fabRegRaw || inv.error) return { success: false, error: inv.error || 'Could not read the Fabric & SKU register.' };
+  const j = _fabRegRaw, raw = String(params.sku || '').trim().toLowerCase().replace(/\s+/g, '');
+  const find = k => (j.skus || []).find(s => String(s.sku || '').trim().toLowerCase().replace(/\s+/g, '') === k);
+  const s = find(raw) || find(raw.split(/[-_\/]+/)[0]);
+  if (!s) return { success: true, found: false, sku: params.sku };
+  const stock = {}; (j.fabrics || []).forEach(f => { stock[f.id] = f; });
+  const isEmb = f => /^extra embroidered fabric back from abdullah/i.test(String(f.notes || '').trim());
+  const LABEL = { fabric: 'Fabric', lining: 'Lining', piping: 'Piping', interfacing: 'Interfacing', buttons: 'Buttons', elastic: 'Elastic', pleats: 'Pleats', hand: 'Hand embroidery', machine: 'Machine embroidery thread' };
+  let fi = 0;
+  const lines = (s.materials || []).map(m => {
+    const f = m.fabric_id ? stock[m.fabric_id] : null;
+    const part = m.component === 'fabric' ? (fi++ === 0 ? 'Main fabric' : 'Secondary fabric') : (LABEL[m.component] || m.component);
+    const mainId = f ? (f.parent_id && stock[f.parent_id] ? Number(f.parent_id) : Number(f.id)) : null;
+    const alts = f ? (j.fabrics || []).filter(x => !isEmb(x) && Number(x.id) !== Number(f.id) && (Number(x.id) === mainId || Number(x.parent_id) === mainId))
+      .map(x => ({ id: Number(x.id), code: x.code || '', name: x.name || '', color: x.color_name || '', type: x.fabric_type || '', stock: Number(x.stock) || 0, unit: x.unit || 'm', main: !x.parent_id })) : [];
+    return { part, component: m.component, linked: !!f, id: f ? Number(f.id) : null, code: f ? (f.code || '') : '', name: f ? f.name : (m.material || ''),
+      type: f ? (f.fabric_type || '') : '', color: f ? (f.color_name || m.color_name || '') : (m.color_name || ''), qty: Number(m.quantity) || 0, unit: m.unit || (f && f.unit) || 'm',
+      stock: f ? Number(f.stock) || 0 : null, shelf: f ? (f.storage_location || '') : '', vendor: m.vendor || '', pleat: m.component === 'pleats' ? [m.attr_type, m.attr_size].filter(Boolean).join(' · ') : '', alts };
+  });
+  const ORDER = ['Main fabric', 'Secondary fabric', 'Lining', 'Piping', 'Interfacing', 'Pleats', 'Buttons', 'Elastic', 'Hand embroidery', 'Machine embroidery thread'];
+  lines.sort((a, b) => (ORDER.indexOf(a.part) + 1 || 99) - (ORDER.indexOf(b.part) + 1 || 99));
+  const MISS = { main: 'Main fabric', secondary: 'Secondary fabric', lining: 'Lining', piping: 'Piping', pleats: 'Pleats' };
+  return { success: true, found: true, sku: s.sku, name: s.name || '', status: s.fabric_status || '', missing: String(s.fabric_missing || '').split(',').filter(Boolean).map(k => MISS[k] || k),
+    extras: { zip: +s.zip === 1, belt: +s.belt === 1, logo: s.logo === null || s.logo === undefined ? true : +s.logo === 1 }, lines };
 }
 
 async function doGetOrders() {
