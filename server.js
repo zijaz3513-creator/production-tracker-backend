@@ -4172,11 +4172,18 @@ async function doAtelierAdminJob(params) {
   const jobId = parseInt(params.jobId, 10);
   const mode = (params.mode || '').toString();
   if (!jobId) return { success: false, error: 'Invalid job.' };
-  if (['pause', 'stop', 'resume'].indexOf(mode) === -1) return { success: false, error: 'Invalid action.' };
+  if (['pause', 'stop', 'resume', 'finish'].indexOf(mode) === -1) return { success: false, error: 'Invalid action.' };
   const rows = await sbFetch('GET', `atelier_jobs?id=eq.${jobId}&status=eq.active&select=*&limit=1`);
   const job = rows && rows[0];
   if (!job) return { success: false, error: 'This job is no longer in progress.' };
   const who = (params.authenticatedName || 'Admin').toString();
+  if (mode === 'finish') {   // Release 98: admin finishes the tailor's job, same as the tailor pressing Finish (QC, or done for samples)
+    if ((job.pause_reason || '') === ADMIN_STOP_REASON) await atelierUpdateJobWithReason(job.id, { pause_reason: null });
+    const r = await doAtelierFinishJob({ authenticatedName: job.tailor, jobId: job.id });
+    if (r && r.success) logLineEvent(job.order_no, job.sku, 'tailoring', 'Finished by admin (' + who + ') for ' + job.tailor, who);
+    else if ((job.pause_reason || '') === ADMIN_STOP_REASON) await atelierUpdateJobWithReason(job.id, { pause_reason: ADMIN_STOP_REASON });
+    return r;
+  }
   if (mode === 'resume') {
     if (job.run_since) return { success: true };
     await atelierPauseRunning(job.tailor, job.id);
