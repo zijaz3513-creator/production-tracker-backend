@@ -2457,7 +2457,7 @@ async function fabRegCall(method, query, body) {
 async function doSetSkuFabric(params) {
   const raw = String(params.sku || '').trim(); if (!raw) return { success: false, error: 'This order has no SKU.' };
   const p0 = raw.split(/[-_\s\/]+/)[0]; const sku = /^\d+[a-z]?$/i.test(p0) ? p0 : raw;          // 981-M-55 -> 981 (base SKU sheet)
-  const part = ['main', 'secondary', 'lining', 'piping'].includes(params.part) ? params.part : 'main';
+  const part = ['main', 'secondary', 'lining', 'piping', 'pleats'].includes(params.part) ? params.part : 'main';   // Release 99: + pleats (register update 44)
   const code = String(params.code || '').trim(); if (!code) return { success: false, error: 'Type the register code or QR no. of the fabric.' };
   const who = (params.authenticatedName || params.role || '').toString();
   try {
