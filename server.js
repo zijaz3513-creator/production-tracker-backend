@@ -740,7 +740,7 @@ async function doReorderStaff(params) {
 // Express app
 // ============================================================
 const app = express();
-app.use(express.json({ limit: '2mb', verify: (req, res, buf) => { req.rawBody = buf; } }));
+app.use(express.json({ limit: '6mb', verify: (req, res, buf) => { req.rawBody = buf; } }));
 app.use(
   cors({
     origin: ALLOWED_ORIGINS.includes('*') ? true : ALLOWED_ORIGINS,
@@ -1484,6 +1484,9 @@ async function routeActionInner(action, params) {
     case 'rmdStock': return doRmdStock(params);
     case 'skuFabrics': return doSkuFabrics(params);
     case 'rmdWhere': return doRmdWhere(params);
+    case 'sampleUpload': return params.role === 'admin' ? doSampleUpload(params) : { success: false, error: 'Not allowed.' };   // Release 101 (FUSS Scan, via the register's API key)
+    case 'sampleGet': return params.role === 'admin' ? doSampleGet(params) : { success: false, error: 'Not allowed.' };
+    case 'sampleSetQty': return params.role === 'admin' ? doSampleSetQty(params) : { success: false, error: 'Not allowed.' };
     case 'getOrder': return doGetOrder(params);
     case 'getOrderByOrderNo': return doGetOrderByOrderNo(params);
     case 'getOrderTimeline': return doGetOrderTimeline(params);
@@ -1839,6 +1842,107 @@ async function doRmdWhere(params) {
     }
     rows.sort((a, b) => a.location.localeCompare(b.location) || String(a.size).localeCompare(String(b.size)) || (a.length || 0) - (b.length || 0));
     return { success: true, sku: base, rows, at: new Date().toISOString() };
+  } catch (e) { return { success: false, error: e.message }; }
+}
+
+// Release 101: SAMPLES from FUSS Scan. A garment photographed in the shop is uploaded to Shopify as a DRAFT product
+// "Sample-<SKU>" (variant SKU sample-<sku>, barcode SAMPLE-<SKU>, price 0, stock tracked). Again for the same SKU = photo added,
+// quantity +1. The label's QR code (SAMPLE-<SKU>) opens it in FUSS to change the quantity.
+// Needs the admin token scopes write_products, write_inventory (+ read_locations).
+function sampleStore() { return SHOP_STORES.find(s => s.domain && s.token && !isDsh(s)); }
+async function shopReq(store, method, path, body) {
+  for (let tries = 0; tries < 4; tries++) {
+    const r = await fetch(`https://${store.domain}/admin/api/${SHOPIFY_API_VERSION}/${path}`, { method, headers: { 'X-Shopify-Access-Token': store.token, Accept: 'application/json', 'Content-Type': 'application/json' }, body: body ? JSON.stringify(body) : undefined });
+    if (r.status === 429) { await new Promise(res => setTimeout(res, 1500 * (tries + 1))); continue; }
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) {
+      const msg = j && j.errors ? (typeof j.errors === 'string' ? j.errors : JSON.stringify(j.errors)) : 'HTTP ' + r.status;
+      throw new Error('Shopify: ' + msg + (r.status === 403 ? ' (the admin token needs write_products and write_inventory)' : ''));
+    }
+    return j;
+  }
+  throw new Error('Shopify is busy - try again in a minute.');
+}
+function sampleCodes(raw) {
+  let s = String(raw || '').trim().replace(/^sample[-_\s]*/i, '');
+  const base = (s.split(/[-_\s\/]+/)[0] || s).trim();
+  if (!base) return null;
+  return { base, sku: 'sample-' + base.toLowerCase(), barcode: 'SAMPLE-' + base.toUpperCase(), title: 'Sample-' + base };
+}
+async function sampleFind(store, c) {
+  const q = `{ productVariants(first: 5, query: "sku:'${c.sku}' OR barcode:'${c.barcode}'") { edges { node { id sku barcode inventoryQuantity inventoryItem { id } product { id title handle status featuredImage { url } } } } } }`;
+  const j = await shopReq(store, 'POST', 'graphql.json', { query: q });
+  if (j.errors) throw new Error('Shopify: ' + JSON.stringify(j.errors).slice(0, 200));
+  const n = ((((j.data || {}).productVariants || {}).edges) || []).map(e => e.node).find(v => String(v.sku || '').toLowerCase() === c.sku || String(v.barcode || '').toUpperCase() === c.barcode);
+  if (!n) return null;
+  const num = gid => Number(String(gid).split('/').pop());
+  return { variantId: num(n.id), inventoryItemId: num(n.inventoryItem.id), productId: num(n.product.id), title: n.product.title, status: n.product.status, image: n.product.featuredImage ? n.product.featuredImage.url : '', qty: Number(n.inventoryQuantity) || 0 };
+}
+let _sampleLoc = null;
+async function sampleLocation(store) {
+  if (process.env.SAMPLE_LOCATION_ID) return Number(process.env.SAMPLE_LOCATION_ID);
+  if (_sampleLoc) return _sampleLoc;
+  try { const s = await shopReq(store, 'GET', 'shop.json'); if (s.shop && s.shop.primary_location_id) return (_sampleLoc = Number(s.shop.primary_location_id)); } catch (e) {}
+  const j = await shopReq(store, 'GET', 'locations.json'); const l = (j.locations || []).find(x => x.active !== false);
+  if (!l) throw new Error('No active Shopify location for the sample stock.');
+  return (_sampleLoc = Number(l.id));
+}
+async function doSampleUpload(params) {
+  const store = sampleStore(); if (!store) return { success: false, error: 'No Shopify store set on the tracker.' };
+  const c = sampleCodes(params.sku); if (!c) return { success: false, error: 'No SKU.' };
+  const img = String(params.image || '').replace(/^data:image\/\w+;base64,/, '');
+  if (img.length < 1000) return { success: false, error: 'No photo was sent.' };
+  try {
+    const loc = await sampleLocation(store), filename = c.sku + '-' + Date.now() + '.jpg';
+    let f = await sampleFind(store, c), created = false;
+    if (f) {
+      await shopReq(store, 'POST', `products/${f.productId}/images.json`, { image: { attachment: img, filename } });
+      await shopReq(store, 'POST', 'inventory_levels/adjust.json', { location_id: loc, inventory_item_id: f.inventoryItemId, available_adjustment: 1 }).catch(async () => {
+        await shopReq(store, 'POST', 'inventory_levels/connect.json', { location_id: loc, inventory_item_id: f.inventoryItemId });
+        await shopReq(store, 'POST', 'inventory_levels/set.json', { location_id: loc, inventory_item_id: f.inventoryItemId, available: 1 });
+      });
+    } else {
+      const title = String(params.title || '').slice(0, 200);
+      const p = (await shopReq(store, 'POST', 'products.json', { product: {
+        title: c.title, status: 'draft', product_type: String(params.productType || '').slice(0, 100), vendor: 'Aeon Abaya',
+        body_html: 'Sample of SKU ' + c.base + (title ? ' – ' + title : '') + '. Photographed in the shop with FUSS' + (params.by ? ' by ' + String(params.by).slice(0, 60) : '') + '.',
+        tags: 'sample, sample-' + c.base.toLowerCase(),
+        variants: [{ sku: c.sku, barcode: c.barcode, price: '0.00', inventory_management: 'shopify', inventory_policy: 'deny', requires_shipping: true }],
+        images: [{ attachment: img, filename }] } })).product;
+      created = true;
+      f = { productId: p.id, variantId: p.variants[0].id, inventoryItemId: p.variants[0].inventory_item_id, title: p.title, status: p.status };
+      await shopReq(store, 'POST', 'inventory_levels/set.json', { location_id: loc, inventory_item_id: f.inventoryItemId, available: 1 });
+    }
+    const now = await sampleFind(store, c).catch(() => null);
+    return { success: true, created, sku: c.sku, barcode: c.barcode, title: (now || f).title, qty: now ? now.qty : (created ? 1 : null), productId: f.productId,
+             adminUrl: `https://${store.domain}/admin/products/${f.productId}` };
+  } catch (e) { return { success: false, error: e.message }; }
+}
+async function doSampleGet(params) {
+  const store = sampleStore(); if (!store) return { success: false, error: 'No Shopify store set on the tracker.' };
+  const c = sampleCodes(params.code || params.sku); if (!c) return { success: false, error: 'No code.' };
+  try {
+    const f = await sampleFind(store, c);
+    if (!f) return { success: true, found: false, sku: c.sku, barcode: c.barcode };
+    const loc = await sampleLocation(store);
+    const lv = await shopReq(store, 'GET', `inventory_levels.json?inventory_item_ids=${f.inventoryItemId}&location_ids=${loc}`);
+    const here = ((lv.inventory_levels || [])[0] || {}).available;
+    return { success: true, found: true, sku: c.sku, barcode: c.barcode, title: f.title, status: f.status, image: f.image, qty: f.qty, qtyHere: here == null ? null : Number(here),
+             productId: f.productId, adminUrl: `https://${store.domain}/admin/products/${f.productId}` };
+  } catch (e) { return { success: false, error: e.message }; }
+}
+async function doSampleSetQty(params) {
+  const store = sampleStore(); if (!store) return { success: false, error: 'No Shopify store set on the tracker.' };
+  const c = sampleCodes(params.code || params.sku); if (!c) return { success: false, error: 'No code.' };
+  const qty = Math.round(Number(params.qty)); if (!(qty >= 0) || qty > 100000) return { success: false, error: 'Type a quantity of 0 or more.' };
+  try {
+    const f = await sampleFind(store, c); if (!f) return { success: false, error: 'Sample ' + c.sku + ' is not in Shopify.' };
+    const loc = await sampleLocation(store);
+    await shopReq(store, 'POST', 'inventory_levels/set.json', { location_id: loc, inventory_item_id: f.inventoryItemId, available: qty }).catch(async (e) => {
+      await shopReq(store, 'POST', 'inventory_levels/connect.json', { location_id: loc, inventory_item_id: f.inventoryItemId });
+      await shopReq(store, 'POST', 'inventory_levels/set.json', { location_id: loc, inventory_item_id: f.inventoryItemId, available: qty });
+    });
+    return { success: true, sku: c.sku, qtyHere: qty };
   } catch (e) { return { success: false, error: e.message }; }
 }
 
