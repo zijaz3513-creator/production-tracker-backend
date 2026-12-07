@@ -2580,7 +2580,14 @@ async function loadEmbOrder(params) {
     const workers = await getActiveStaffNames('handembworker');
     if (workers.indexOf(nm) !== -1 && person !== nm) return { error: person ? 'This order is assigned to ' + person + ', not you.' : 'This order has not been assigned to a person yet.' };
   }
-  if (k.kind === 'hand' && !params._allowSplit && (await getHandParts(row - 2)).length) return { error: 'This order is split between several people — use the parts list (each person starts and finishes their own part).' };
+  if (k.kind === 'hand' && !params._allowSplit && (await getHandParts(row - 2)).length) {
+    // Release 100: parts left over from an earlier round (the order was reset to "needs hand embroidery", or the row was
+    // deleted and reused for a new order) blocked "Receive this order" with the split message. Parts only count while the
+    // hand embroidery is actually in progress (RCVD / WORK / PAUSE / DONE) - otherwise they are old and are removed.
+    const hc = parseEmbValue(rec[col]).code;
+    if (['RCVD', 'WORK', 'PAUSE', 'DONE', 'GREEN'].indexOf(hc) !== -1) return { error: 'This order is split between several people — use the parts list (each person starts and finishes their own part).' };
+    await deleteHandParts(row - 2);
+  }
   return { rec, col, kind: k.kind, id: row - 2, person: person || '', cur: parseEmbValue(rec[col]) };
 }
 async function saveEmb(ctx, value) {
@@ -3090,6 +3097,7 @@ async function doUpdateHandEmb(params) {
 
   if (value === 'CLEAR') {
     await sbUpdate('orders', row - 2, { hand_emb: null, hand_emb_person: null });
+    await deleteHandParts(row - 2);   // Release 100
     return { success: true };
   }
 
@@ -3097,6 +3105,7 @@ async function doUpdateHandEmb(params) {
     return { success: false, error: 'Invalid hand embroidery value format.' };
   }
   await sbUpdate('orders', row - 2, { hand_emb: value, hand_emb_person: value.startsWith('RED|') ? ((params.person || '').toString() || null) : null });
+  if (/^(NEED|RED|SKIP)\|/.test(value)) await deleteHandParts(row - 2);   // Release 100: a new round starts without old parts
   if (value.startsWith('NEED|')) notifyHandDesk('Hand embroidery needed', 'Order ' + (await getOrderNo(row)) + ' needs hand embroidery.');
   return { success: true };
 }
@@ -3444,6 +3453,7 @@ async function doUndoMarkDone(params) {
 async function doDeleteOrder(params) {
   const row = parseRow(params);
   if (!row) return { success: false, error: 'Invalid row.' };
+  await deleteHandParts(row - 2);   // Release 100: the row can be reused by a new order - its hand parts must not stay
   await sbUpdate('orders', row - 2, {
     sr_no: null, order_no: null, sku: null, fabric_status: null,
     fabric_name: null, fabric_made_in: null, garment_type: null, order_type: null,
