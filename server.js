@@ -1481,6 +1481,7 @@ async function routeActionInner(action, params) {
     case 'getOrders': return doGetOrders();
     case 'getFabricInventory': return doGetFabricInventory();
     case 'shopProducts': return params.role === 'admin' ? doShopProducts(params) : { success: false, error: 'Not allowed.' };
+    case 'shopProductsAll': return params.role === 'admin' ? doShopProductsAll(params) : { success: false, error: 'Not allowed.' };   // Release 102: + draft / archived (FUSS Scan)
     case 'rmdStock': return doRmdStock(params);
     case 'skuFabrics': return doSkuFabrics(params);
     case 'rmdWhere': return doRmdWhere(params);
@@ -1789,6 +1790,36 @@ async function doShopProducts(params) {
   }
   const data = { success: true, store: store.name, count: out.length, products: out, fetchedAt: new Date().toISOString() };
   _shopProdCache = { at: Date.now(), data };
+  return data;
+}
+
+// Release 102: ACTIVE + DRAFT + ARCHIVED products (with price and status) for FUSS Scan - the camera / typed SKU finds those too.
+let _shopProdAllCache = { at: 0, data: null };
+async function doShopProductsAll(params) {
+  const store = SHOP_STORES.find(s => s.domain && s.token && !isDsh(s));
+  if (!store) return { success: false, error: 'No Shopify store set on the tracker.' };
+  if (_shopProdAllCache.data && Date.now() - _shopProdAllCache.at < 600000 && !params.refresh) return _shopProdAllCache.data;
+  const fields = 'id,handle,title,product_type,tags,images,variants,updated_at,published_at,status';
+  const out = [];
+  for (const st of ['active', 'draft', 'archived']) {
+    let url = `https://${store.domain}/admin/api/${SHOPIFY_API_VERSION}/products.json?status=${st}&limit=250&fields=${fields}`;
+    for (let page = 0; url && page < 30; page++) {
+      let r;
+      for (let tries = 0; tries < 4; tries++) { r = await fetch(url, { headers: { 'X-Shopify-Access-Token': store.token, Accept: 'application/json' } }); if (r.status !== 429) break; await new Promise(res => setTimeout(res, 2000 * (tries + 1))); }
+      if (!r.ok) return { success: false, error: 'Shopify answered HTTP ' + r.status };
+      const j = await r.json();
+      (j.products || []).forEach(p => out.push({
+        handle: p.handle, title: p.title, product_type: p.product_type || '', status: p.status,
+        tags: String(p.tags || '').split(',').map(t => t.trim()).filter(Boolean),
+        updated_at: p.updated_at, published: !!p.published_at,
+        images: (p.images || []).slice(0, 8).map(i => ({ src: i.src })),
+        variants: (p.variants || []).map(v => ({ sku: v.sku || '', barcode: v.barcode || '', option1: v.option1, option2: v.option2, option3: v.option3, price: v.price, qty: Number(v.inventory_quantity) || 0 }))
+      }));
+      const m = (r.headers.get('link') || '').match(/<([^>]+)>;\s*rel="next"/); url = m ? m[1] : null;
+    }
+  }
+  const data = { success: true, store: store.name, count: out.length, products: out, fetchedAt: new Date().toISOString() };
+  _shopProdAllCache = { at: Date.now(), data };
   return data;
 }
 
