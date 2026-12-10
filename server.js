@@ -1485,6 +1485,7 @@ async function routeActionInner(action, params) {
     case 'rmdStock': return doRmdStock(params);
     case 'skuFabrics': return doSkuFabrics(params);
     case 'rmdWhere': return doRmdWhere(params);
+    case 'issuedReport': return params.role === 'admin' ? doIssuedReport(params) : { success: false, error: 'Not allowed.' };   // Release 103
     case 'sampleUpload': return params.role === 'admin' ? doSampleUpload(params) : { success: false, error: 'Not allowed.' };   // Release 101 (FUSS Scan, via the register's API key)
     case 'sampleGet': return params.role === 'admin' ? doSampleGet(params) : { success: false, error: 'Not allowed.' };
     case 'sampleSetQty': return params.role === 'admin' ? doSampleSetQty(params) : { success: false, error: 'Not allowed.' };
@@ -1975,6 +1976,69 @@ async function doSampleSetQty(params) {
     });
     return { success: true, sku: c.sku, qtyHere: qty };
   } catch (e) { return { success: false, error: e.message }; }
+}
+
+// Release 103: Reports → Issued. Every fabric issue to a master between two dates:
+//  - tracker: orders given to a master (master_assigned_at) with order no., SKU, the fabric typed on the order and its metres
+//  - Fabric & SKU register / FUSS: the SKU sheet (main / secondary / lining / piping / pleats, stock code + QR no. + metres per piece)
+//  - Fabric & SKU register: the stock actually taken out for that order (fabric history "use", register update 52)
+async function doIssuedReport(params) {
+  const ok = d => /^\d{4}-\d{2}-\d{2}$/.test(String(d || ''));
+  const from = ok(params.from) ? params.from : new Date(Date.now() - 30 * 864e5).toISOString().slice(0, 10), to = ok(params.to) ? params.to : new Date().toISOString().slice(0, 10);
+  if (to < from) return { success: false, error: 'The "to" date is before the "from" date.' };
+  const a = new Date(from + 'T00:00:00+03:00').toISOString(), b = new Date(new Date(to + 'T00:00:00+03:00').getTime() + 864e5).toISOString();   // Kuwait days
+  const sel = 'id,order_no,sku,master,master_assigned_at,fabric_name,fabric_made_in,garment_type,size,length,is_done,tailor';
+  const orders = (await sbFetch('GET', `orders?master=not.is.null&master_assigned_at=gte.${encodeURIComponent(a)}&master_assigned_at=lt.${encodeURIComponent(b)}&select=${sel}&order=master_assigned_at.asc&limit=10000`)) || [];
+  let reg = null, uses = [], regError = '';
+  try { await doGetFabricInventory(); reg = _fabRegRaw; } catch (e) { regError = 'Fabric & SKU register: ' + e.message; }
+  try { const j = await fabRegCall('GET', { resource: 'history', action: 'uses', from, to }); uses = j.uses || []; }
+  catch (e) { regError = (regError ? regError + ' · ' : '') + 'Stock taken out could not be read (' + e.message + ' – needs register update 52)'; }
+  const fab = {}; ((reg && reg.fabrics) || []).forEach(f => { fab[f.id] = f; });
+  const norm = x => String(x || '').trim().toLowerCase().replace(/\s+/g, '');
+  const skuOf = {}; ((reg && reg.skus) || []).forEach(sk => { skuOf[norm(sk.sku)] = sk; });
+  const PART = { fabric: 'Main', lining: 'Lining', piping: 'Piping', pleats: 'Pleats', interfacing: 'Interfacing' };
+  const sheet = sku => {
+    const k = norm(sku), sk = skuOf[k] || skuOf[k.split(/[-_\/]+/)[0]]; if (!sk) return { status: '', lines: [] };
+    let nFab = 0;
+    const lines = (sk.materials || []).filter(m => PART[m.component]).map(m => {
+      const f = m.fabric_id ? fab[m.fabric_id] : null, part = m.component === 'fabric' ? (nFab++ ? 'Secondary' : 'Main') : PART[m.component];
+      return { part, name: ((f ? f.name : m.material) + ' ' + (f ? f.color_name || '' : m.color_name || '')).trim(), code: f ? (f.code || '') : '', qr: f ? Number(f.id) : null, metres: Number(m.quantity) || 0, unit: m.unit || 'm' };
+    });
+    return { status: sk.fabric_status || '', lines };
+  };
+  const byOrder = {}; uses.forEach(u => { const k = norm(u.orderNo).replace(/^#/, ''); if (k) (byOrder[k] = byOrder[k] || []).push(u); });
+  const usedFor = (o) => { const k = norm(o.order_no).replace(/^#/, ''), list = byOrder[k] || []; const base = norm(o.sku).split(/[-_\/]+/)[0];
+    const mine = list.filter(u => !u.sku || norm(u.sku).split(/[-_\/]+/)[0] === base); mine.forEach(u => { u._used = true; }); return mine; };
+  const fx = v => { const m = String(v || '').match(/^C:(.*)\|M:(.*)$/); return m ? { colour: m[1], metres: m[2] } : { colour: '', metres: '' }; };
+  const rows = orders.map(o => {
+    const sh = sheet(o.sku), t = fx(o.fabric_made_in), st = usedFor(o);
+    const main = sh.lines.find(l => l.part === 'Main');
+    return { at: o.master_assigned_at, master: o.master, orderNo: o.order_no || '', sku: o.sku || '', garment: o.garment_type || '', size: o.size || '', length: o.length || '',
+      trackerFabric: [o.fabric_name, t.colour].filter(Boolean).join(' '), trackerMetres: t.metres ? Number(t.metres) || t.metres : '',
+      fussStatus: sh.status, sheet: sh.lines, plannedMain: main ? main.metres : '', plannedTotal: Math.round(sh.lines.filter(l => l.unit === 'm' && l.part !== 'Interfacing').reduce((x, l) => x + l.metres, 0) * 100) / 100,
+      stock: st.map(u => ({ at: u.at, code: u.code, qr: u.fabricId, name: (u.name + ' ' + (u.colour || '')).trim(), qty: u.qty, unit: u.unit })),
+      stockMetres: Math.round(st.reduce((x, u) => x + (u.unit === 'm' ? u.qty : 0), 0) * 100) / 100, done: !!o.is_done };
+  });
+  // stock taken out in the period for orders that were given to a master before it (or not in the tracker)
+  const rest = uses.filter(u => !u._used);
+  if (rest.length) {
+    const nos = [...new Set(rest.map(u => String(u.orderNo || '').trim()).filter(Boolean))].slice(0, 300);
+    let other = [];
+    if (nos.length) try { other = (await sbFetch('GET', `orders?order_no=in.(${nos.map(n => '"' + n.replace(/"/g, '') + '"').join(',')})&select=${sel}&limit=2000`)) || []; } catch (e) { }
+    const oBy = {}; other.forEach(o => { (oBy[norm(o.order_no)] = oBy[norm(o.order_no)] || []).push(o); });
+    rest.forEach(u => {
+      const cands = oBy[norm(u.orderNo)] || [], base = norm(u.sku).split(/[-_\/]+/)[0];
+      const o = cands.find(x => !u.sku || norm(x.sku).split(/[-_\/]+/)[0] === base) || cands[0] || null;
+      const sh = sheet(u.sku || (o && o.sku) || ''), main = sh.lines.find(l => l.part === 'Main');
+      rows.push({ at: u.at, master: o ? (o.master || '') : '', orderNo: u.orderNo || '', sku: u.sku || (o && o.sku) || '', garment: o ? o.garment_type || '' : '', size: o ? o.size || '' : '', length: o ? o.length || '' : '',
+        trackerFabric: o ? [o.fabric_name, fx(o.fabric_made_in).colour].filter(Boolean).join(' ') : '', trackerMetres: o ? (fx(o.fabric_made_in).metres || '') : '',
+        fussStatus: sh.status, sheet: sh.lines, plannedMain: main ? main.metres : '', plannedTotal: Math.round(sh.lines.filter(l => l.unit === 'm' && l.part !== 'Interfacing').reduce((x, l) => x + l.metres, 0) * 100) / 100,
+        stock: [{ at: u.at, code: u.code, qr: u.fabricId, name: (u.name + ' ' + (u.colour || '')).trim(), qty: u.qty, unit: u.unit }], stockMetres: u.unit === 'm' ? u.qty : 0, done: o ? !!o.is_done : false,
+        stockOnly: true, assignedAt: o ? o.master_assigned_at : null });
+    });
+  }
+  rows.sort((x, y) => String(x.at).localeCompare(String(y.at)));
+  return { success: true, from, to, rows, regError };
 }
 
 // Release 97: every material on a SKU's sheet in the Fabric & SKU register, with the stock item's code / QR no. / fabric type
