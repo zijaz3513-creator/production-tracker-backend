@@ -294,7 +294,7 @@ const MAX_FABRIC_SLOTS = 6;
 
 // Which actions each role may call. Admin bypasses this check entirely.
 const ROLE_PERMISSIONS = {
-  inventory: ['getOrders', 'handPartsList', 'getOrder', 'getOrderByOrderNo', 'getOrderTimeline', 'updateOrderDetails', 'updateFabric', 'updateFabricDetails', 'setSkuFabric', 'fabricStockList', 'updateMachEmb', 'updateHandEmb', 'markDone'],
+  inventory: ['getOrders', 'handPartsList', 'getOrder', 'getOrderByOrderNo', 'getOrderTimeline', 'updateOrderDetails', 'updateFabric', 'updateFabricDetails', 'setSkuFabric', 'skuLineSet', 'skuLineRemove', 'skuConfirm', 'fabricStockList', 'updateMachEmb', 'updateHandEmb', 'markDone'],
   master: ['getOrders', 'handPartsList', 'getOrder', 'getOrderByOrderNo', 'getOrderTimeline', 'updateTailor', 'sendOrderEmb', 'embReady', 'embMasterReceive', 'masterStart', 'masterPause', 'masterResume', 'masterFinish'], // masters can no longer return / reject — only QC rejects
   tailor: [
     'getOrders', 'getOrder', 'getOrderByOrderNo', 'getOrderTimeline', 'markDone', 'sendOrderEmb', 'getSamples', 'markSampleDone', 'sendSampleEmb',
@@ -325,7 +325,7 @@ const ROLE_PERMISSIONS = {
   // Same access as Admin, except it cannot delete orders/samples or remove
   // staff — those three stay Admin-only.
   fulfillment: [
-    'getOrders', 'handPartsList', 'getOrder', 'getOrderByOrderNo', 'getOrderTimeline', 'addOrder', 'updateOrderDetails', 'updateFabric', 'updateFabricDetails', 'setSkuFabric',
+    'getOrders', 'handPartsList', 'getOrder', 'getOrderByOrderNo', 'getOrderTimeline', 'addOrder', 'updateOrderDetails', 'updateFabric', 'updateFabricDetails', 'setSkuFabric', 'skuLineSet', 'skuLineRemove', 'skuConfirm',
     'updateMachEmb', 'updateHandEmb', 'updateMaster', 'updateTailor',
     'masterStart', 'masterPause', 'masterResume', 'masterFinish', 'masterReturn',
     'setEmbPerson', 'driverList', 'driverPickup', 'driverAssign', 'embAdminReceive', 'embBatch', 'abdBatches', 'embUndoFinish', 'fabricStockList', 'embExtraFabric', 'shopList', 'shopOrder', 'shopFulfil', 'shopComment', 'shopNote', 'shopTags', 'shopEmail', 'embReady', 'embMasterReceive', 'embAssignWorker',
@@ -1511,6 +1511,7 @@ async function routeActionInner(action, params) {
     case 'embUndoFinish': return doEmbUndoFinish(params);
     case 'fabricStockList': return doFabricStockList(params);
     case 'setSkuFabric': return doSetSkuFabric(params);
+    case 'skuLineSet': case 'skuLineRemove': case 'skuConfirm': return doSkuLineEdit(action, params);   // Release 104
     case 'embExtraFabric': return doEmbExtraFabric(params);
     case 'driverList': return doDriverList(params);
     case 'driverPickup': return doDriverPickup(params);
@@ -2052,8 +2053,14 @@ async function doSkuFabrics(params) {
   const stock = {}; (j.fabrics || []).forEach(f => { stock[f.id] = f; });
   const isEmb = f => /^extra embroidered fabric back from abdullah/i.test(String(f.notes || '').trim());
   const LABEL = { fabric: 'Fabric', lining: 'Lining', piping: 'Piping', interfacing: 'Interfacing', buttons: 'Buttons', elastic: 'Elastic', pleats: 'Pleats', hand: 'Hand embroidery', machine: 'Machine embroidery thread' };
+  // Release 104: when FUSS left the SKU pending, show FUSS's pending choice (register update 53: skus/sheet) - that is what Confirm approves
+  let mats = s.materials || [], fromDraft = false;
+  if (s.fabric_status === 'pending' && s.fabric_draft) {
+    try { const sh = await fabRegCall('GET', { resource: 'skus', action: 'sheet', sku: s.sku }); if (sh && sh.found && Array.isArray(sh.materials)) { mats = sh.materials; fromDraft = !!sh.fromDraft; } } catch (e) { /* older register: show the sheet */ }
+  }
+  const nth = {}; mats = mats.map(m => Object.assign({}, m, { nth: m.nth != null ? Number(m.nth) : (nth[m.component] = nth[m.component] == null ? 0 : nth[m.component] + 1) }));
   let fi = 0;
-  const lines = (s.materials || []).map(m => {
+  const lines = mats.map(m => {
     const f = m.fabric_id ? stock[m.fabric_id] : null;
     const part = m.component === 'fabric' ? (fi++ === 0 ? 'Main fabric' : 'Secondary fabric') : (LABEL[m.component] || m.component);
     const mainId = f ? (f.parent_id && stock[f.parent_id] ? Number(f.parent_id) : Number(f.id)) : null;
@@ -2061,12 +2068,13 @@ async function doSkuFabrics(params) {
       .map(x => ({ id: Number(x.id), code: x.code || '', name: x.name || '', color: x.color_name || '', type: x.fabric_type || '', stock: Number(x.stock) || 0, unit: x.unit || 'm', main: !x.parent_id })) : [];
     return { part, component: m.component, linked: !!f, id: f ? Number(f.id) : null, code: f ? (f.code || '') : '', name: f ? f.name : (m.material || ''),
       type: f ? (f.fabric_type || '') : '', color: f ? (f.color_name || m.color_name || '') : (m.color_name || ''), qty: Number(m.quantity) || 0, unit: m.unit || (f && f.unit) || 'm',
-      stock: f ? Number(f.stock) || 0 : null, shelf: f ? (f.storage_location || '') : '', vendor: m.vendor || '', pleat: m.component === 'pleats' ? [m.attr_type, m.attr_size].filter(Boolean).join(' · ') : '', alts };
+      stock: f ? Number(f.stock) || 0 : null, shelf: f ? (f.storage_location || '') : '', vendor: m.vendor || '', pleat: m.component === 'pleats' ? [m.attr_type, m.attr_size].filter(Boolean).join(' · ') : '', alts,
+      lineId: m.id ? Number(m.id) : null, nth: m.nth };
   });
   const ORDER = ['Main fabric', 'Secondary fabric', 'Lining', 'Piping', 'Interfacing', 'Pleats', 'Buttons', 'Elastic', 'Hand embroidery', 'Machine embroidery thread'];
   lines.sort((a, b) => (ORDER.indexOf(a.part) + 1 || 99) - (ORDER.indexOf(b.part) + 1 || 99));
   const MISS = { main: 'Main fabric', secondary: 'Secondary fabric', lining: 'Lining', piping: 'Piping', pleats: 'Pleats' };
-  return { success: true, found: true, sku: s.sku, name: s.name || '', status: s.fabric_status || '', missing: String(s.fabric_missing || '').split(',').filter(Boolean).map(k => MISS[k] || k),
+  return { success: true, found: true, sku: s.sku, name: s.name || '', status: s.fabric_status || '', fromDraft, missing: String(s.fabric_missing || '').split(',').filter(Boolean).map(k => MISS[k] || k),
     extras: { zip: +s.zip === 1, belt: +s.belt === 1, logo: s.logo === null || s.logo === undefined ? true : +s.logo === 1 }, lines };
 }
 
@@ -2666,6 +2674,32 @@ async function doSetSkuFabric(params) {
       if (rec) logOrderEvent({ orderId: rec.id, orderNo: rec.order_no, sku: rec.sku }, 'fabric', `Register fabric for SKU ${sku} (${part}): ${j.fabric.code || 'QR #' + j.fabric.id} ${j.fabric.name} ${j.fabric.color || ''} · ${j.metres} m`, who); }
     return { success: true, sku, part, fabric: j.fabric, metres: j.metres };
   } catch (e) { return { success: false, error: 'Fabric & SKU register: ' + e.message }; }
+}
+// Release 104: "Fabrics · SKU" popup - Confirm / Change a line / Add a line / Remove a line in the Fabric & SKU register.
+// Register update 53 approves the SKU in FUSS at once (staff correct FUSS mistakes here, by register code / QR no.).
+async function doSkuLineEdit(action, params) {
+  const sku = String(params.sku || '').trim(); if (!sku) return { success: false, error: 'No SKU.' };
+  const by = (params.authenticatedName || params.role || '').toString();
+  const regAction = action === 'skuConfirm' ? 'tracker_confirm' : action === 'skuLineRemove' ? 'remove_line' : 'set_line';
+  const body = { sku, by };
+  if (action !== 'skuConfirm') {
+    if (params.lineId) body.lineId = Number(params.lineId);
+    if (params.component) body.component = String(params.component);
+    if (params.nth !== undefined && params.nth !== null && params.nth !== '') body.nth = Number(params.nth);
+  }
+  if (action === 'skuLineSet') {
+    body.code = String(params.code || '').trim(); if (!body.code) return { success: false, error: 'Type the register code or QR no.' };
+    if (Number(params.metres) > 0) body.metres = Number(params.metres);
+    if (params.part) body.part = String(params.part);
+  }
+  try {
+    const j = await fabRegCall('POST', { resource: 'skus', action: regAction }, body);
+    _fabInvCache = { at: 0, data: null };
+    return Object.assign({ success: true }, j);
+  } catch (e) {
+    const old = /unknown|not found|HTTP 404/i.test(e.message) ? ' (upload register update 53 to /fab first)' : '';
+    return { success: false, error: 'Fabric & SKU register: ' + e.message + old };
+  }
 }
 async function doFabricStockList() {
   try {
