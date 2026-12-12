@@ -5905,6 +5905,287 @@ app.post('/mcp/:apiKey', async (req, res) => {
   }
 });
 
+// ============================================================
+// Release 105: CEO connector (MCP) - Production Tracker + Fabric & SKU register + FUSS in one link.
+// Add in Claude as a custom connector:  https://<render-app>/ceo-mcp/<CEO_MCP_KEY>
+// Env on Render: CEO_MCP_KEY (24+ random letters/numbers). Reports read everything; three small actions:
+// add an internal note to an order, set / clear urgent, confirm a SKU's fabrics in FUSS.
+// ============================================================
+const CEO_KEY = (process.env.CEO_MCP_KEY || '').trim();
+const CEO_TZ = '+03:00';   // Kuwait
+let _ceoCache = { at: 0, rows: null, info: null };
+async function ceoOrders(force) {
+  if (!force && _ceoCache.rows && Date.now() - _ceoCache.at < 60000) return _ceoCache;
+  const recs = (await sbSelectAll('orders', 'id')).filter(r => !isBlankOrder_(r));
+  let info = new Map(); try { info = await getAtelierLineInfoMap(); } catch (e) {}
+  _ceoCache = { at: Date.now(), rows: recs, info };
+  return _ceoCache;
+}
+function ceoDate(v) {
+  if (!v) return null;
+  const s = String(v).trim(), m = s.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})(?:[,\s]+(\d{1,2}):(\d{2}))?/);
+  if (m) return new Date(`${m[3]}-${m[2].padStart(2, '0')}-${m[1].padStart(2, '0')}T${(m[4] || '0').padStart(2, '0')}:${m[5] || '00'}:00${CEO_TZ}`);
+  const d = new Date(/^\d{4}-\d{2}-\d{2}$/.test(s) ? s + 'T00:00:00' + CEO_TZ : s); return isNaN(d) ? null : d;
+}
+const ceoKwDay = d => d ? new Date(d.getTime() + 3 * 3600e3).toISOString().slice(0, 10) : null;
+const ceoDays = (a, b) => (a && b) ? Math.round((b - a) / 864e5 * 10) / 10 : null;
+function ceoRange(from, to, defDays) {
+  const ok = d => /^\d{4}-\d{2}-\d{2}$/.test(String(d || ''));
+  const t = ok(to) ? to : ceoKwDay(new Date()), f = ok(from) ? from : ceoKwDay(new Date(Date.now() - (defDays || 30) * 864e5));
+  return { from: f, to: t, a: new Date(f + 'T00:00:00' + CEO_TZ), b: new Date(new Date(t + 'T00:00:00' + CEO_TZ).getTime() + 864e5) };
+}
+const ceoEmbRed = v => /^(RED|NEED|RCVD|WORK|PAUSE|SENT|READY|TRANSIT)[|:]/.test(v || '');
+function ceoStage(r, inf) {
+  if (r.cleanup_at) return 'Removed (cleanup)';
+  if (r.is_done) return 'Done';
+  if (/^Ready Made/i.test(r.fabric_status || '')) return 'Ready-made (awaiting supervisor)';
+  if (inf && inf.qc) return 'In QC';
+  if (ceoEmbRed(r.machine_emb)) return 'Machine embroidery';
+  if (ceoEmbRed(r.hand_emb)) return 'Hand embroidery';
+  if (r.tailor) return (inf && inf.paused) ? 'With tailor (paused)' : 'With tailor';
+  if (r.master) return 'With master (cutting)';
+  if (r.fabric_status === 'Not Available') return 'No fabric';
+  if (!r.fabric_status) return 'Fabric not checked';
+  return 'Fabric ready - waiting for master';
+}
+const CEO_STAGES = ['Fabric not checked', 'No fabric', 'Fabric ready - waiting for master', 'With master (cutting)', 'Machine embroidery', 'Hand embroidery', 'With tailor', 'With tailor (paused)', 'In QC', 'Ready-made (awaiting supervisor)', 'Done', 'Removed (cleanup)'];
+function ceoLine(r, inf, full) {
+  const created = ceoDate(r.created_at), done = ceoDate(r.done_at), now = new Date();
+  const o = { orderNo: r.order_no, sku: r.sku, stage: ceoStage(r, inf), garment: r.garment_type || null, orderType: r.order_type || null,
+    urgent: !!r.urgent, dueDate: r.urgent_due_date || null, master: r.master || null, tailor: r.tailor || null,
+    machineEmbroidery: r.machine_emb ? embLabel(r.machine_emb) : null, handEmbroidery: r.hand_emb ? embLabel(r.hand_emb) : null,
+    created: created ? created.toISOString() : null, done: done ? done.toISOString() : null,
+    ageDays: created ? ceoDays(created, done || now) : null };
+  if (inf && inf.ms) o.tailorWorkHours = Math.round(inf.ms / 36e5 * 10) / 10;
+  if (r.urgent && r.urgent_due_date && !r.is_done && ceoKwDay(now) > r.urgent_due_date) o.overdue = true;
+  if (full) Object.assign(o, { fabricStatus: r.fabric_status || null, fabricName: r.fabric_name || null, fabricSource: r.fabric_source || null,
+    masterAssigned: r.master_assigned_at || null, tailorAssigned: r.tailor_assigned_at || null, machEmbPerson: r.mach_emb_person || null, handEmbPerson: r.hand_emb_person || null,
+    size: r.size || null, notes: r.notes || null, reworkNote: r.rework_note || null, cleanupNote: r.cleanup_note || null });
+  return o;
+}
+const ceoNorm = x => String(x || '').trim().toLowerCase().replace(/\s+/g, '').replace(/^#/, '');
+const ceoBase = x => ceoNorm(x).split(/[-_\/]+/)[0];
+async function ceoRegister() { const inv = await doGetFabricInventory(); if (!_fabRegRaw) throw new Error(inv.error || 'Could not read the Fabric & SKU register.'); return _fabRegRaw; }
+function ceoFuss(reg, open) {
+  const st = { approved: 0, pending: 0, ask: 0, none: 0, unchecked: 0 }, missing = [], updated = [];
+  const bySku = {};
+  (reg.skus || []).forEach(s => {
+    const k = s.fabric_status === 'approved' || s.fabric_status === 'pending' || s.fabric_status === 'ask' || s.fabric_status === 'none' ? s.fabric_status : 'unchecked';
+    st[k]++; bySku[ceoNorm(s.sku)] = s;
+    if (s.fabric_missing) missing.push({ sku: s.sku, parts: String(s.fabric_missing).split(',').filter(Boolean) });
+    if (s.ext_change_at) updated.push({ sku: s.sku, at: s.ext_change_at });
+  });
+  const res = { skuSheets: (reg.skus || []).length, status: { approved: st.approved, pending: st.pending, askKrishna: st.ask, noFabric: st.none, notChecked: st.unchecked },
+    decided: st.approved + st.pending + st.ask + st.none, noBarcodeParts: missing.length, updatedInTrackerOrRegister: updated.length };
+  if (open) {
+    const block = {}; open.forEach(r => { if (r.master) return; const s = bySku[ceoNorm(r.sku)] || bySku[ceoBase(r.sku)]; const k = s ? (s.fabric_status || 'not checked') : 'no SKU sheet'; if (k !== 'approved') (block[k] = block[k] || []).push(r.order_no + ' / ' + r.sku); });
+    res.openOrdersNotApprovedInFuss = Object.fromEntries(Object.entries(block).map(([k, v]) => [k, { lines: v.length, examples: v.slice(0, 15) }]));
+  }
+  return { summary: res, missing, updated };
+}
+function ceoText(obj) { return mcpJson(obj); }
+function buildCeoMcpServer() {
+  const server = new McpServer({ name: 'aeon-ceo', title: 'AEON - Production, Fabrics & FUSS', version: '1.0.0' }, {
+    instructions: 'AEON Abaya operations for the CEO. Three systems in one: the Production Tracker (orders, stages, masters, tailors, embroidery, QC), the Fabric & SKU register (fabric stock, what was taken out, each SKU\'s fabrics) and FUSS (which SKUs have their fabrics approved). Start with business_overview. Dates are Kuwait time (YYYY-MM-DD). Answer in plain business language, never show internal ids unless asked. Actions (add_order_note, set_urgent, confirm_sku_fabrics) change live data: say exactly what will change and get a clear yes first.' });
+  const RO = { readOnlyHint: true, openWorldHint: false };
+
+  server.registerTool('business_overview', { title: 'Business overview', annotations: RO,
+    description: 'One snapshot of the whole operation: open order lines by production stage, urgent and overdue lines, lines finished in the last 7 and 30 days, average days from order to done, the oldest open lines, FUSS fabric approval progress, open lines blocked because their SKU is not approved in FUSS, and fabric stock totals. Start here.',
+    inputSchema: {} }, async () => {
+    const { rows, info } = await ceoOrders();
+    const now = new Date(), d7 = now - 7 * 864e5, d30 = now - 30 * 864e5;
+    const open = rows.filter(r => !r.is_done && !r.cleanup_at), stages = {};
+    rows.forEach(r => { const s = ceoStage(r, info.get((r.order_no || '') + '|' + (r.sku || ''))); if (s !== 'Done' && s !== 'Removed (cleanup)') stages[s] = (stages[s] || 0) + 1; });
+    const done = rows.filter(r => r.is_done && !r.cleanup_at), done30 = done.filter(r => { const d = ceoDate(r.done_at); return d && d >= d30; });
+    const leads = done30.map(r => ceoDays(ceoDate(r.created_at), ceoDate(r.done_at))).filter(x => x != null && x >= 0).sort((a, b) => a - b);
+    const urgent = open.filter(r => r.urgent), overdue = urgent.filter(r => r.urgent_due_date && ceoKwDay(now) > r.urgent_due_date);
+    const oldest = open.map(r => ({ r, c: ceoDate(r.created_at) })).filter(x => x.c).sort((a, b) => a.c - b.c).slice(0, 10)
+      .map(x => ceoLine(x.r, info.get((x.r.order_no || '') + '|' + (x.r.sku || ''))));
+    const out = { asOf: now.toISOString(), production: {
+      openLines: open.length, byStage: Object.fromEntries(CEO_STAGES.filter(s => stages[s]).map(s => [s, stages[s]])),
+      urgentOpen: urgent.length, urgentOverdue: overdue.map(r => ({ orderNo: r.order_no, sku: r.sku, dueDate: r.urgent_due_date, stage: ceoStage(r, info.get((r.order_no || '') + '|' + (r.sku || ''))) })),
+      finishedLast7Days: done.filter(r => { const d = ceoDate(r.done_at); return d && d >= d7; }).length, finishedLast30Days: done30.length,
+      averageDaysOrderToDoneLast30: leads.length ? Math.round(leads.reduce((a, b) => a + b, 0) / leads.length * 10) / 10 : null,
+      medianDaysOrderToDoneLast30: leads.length ? leads[Math.floor(leads.length / 2)] : null, oldestOpenLines: oldest } };
+    try {
+      const reg = await ceoRegister();
+      out.fuss = ceoFuss(reg, open).summary;
+      const fabs = (reg.fabrics || []).filter(f => (f.category || 'fabric') === 'fabric');
+      out.fabricStock = { stockItems: fabs.length, totalMetres: Math.round(fabs.reduce((n, f) => n + (Number(f.stock) || 0), 0)), itemsAtZero: fabs.filter(f => !(Number(f.stock) > 0)).length, itemsUnder5m: fabs.filter(f => Number(f.stock) > 0 && Number(f.stock) < 5).length };
+    } catch (e) { out.registerError = e.message; }
+    return ceoText(out);
+  });
+
+  server.registerTool('find_orders', { title: 'Find order lines', annotations: RO,
+    description: 'List production order lines with filters: text (order number or SKU), stage, person (master, tailor or embroidery person), urgent only, overdue only, and created / finished date ranges. Open lines only unless include_done is true. Newest first.',
+    inputSchema: { query: z.string().optional().describe('Part of an order number or SKU'), stage: z.enum(CEO_STAGES).optional(),
+      person: z.string().optional().describe('Master, tailor or embroidery person name (part of the name is fine)'), urgent_only: z.boolean().optional(), overdue_only: z.boolean().optional(),
+      include_done: z.boolean().optional(), created_from: z.string().optional().describe('YYYY-MM-DD'), created_to: z.string().optional(), done_from: z.string().optional(), done_to: z.string().optional(),
+      limit: z.number().int().min(1).max(200).optional() } }, async (p) => {
+    const { rows, info } = await ceoOrders();
+    const q = ceoNorm(p.query), who = String(p.person || '').trim().toLowerCase(), today = ceoKwDay(new Date());
+    const cr = (p.created_from || p.created_to) ? ceoRange(p.created_from || '2000-01-01', p.created_to) : null, dr = (p.done_from || p.done_to) ? ceoRange(p.done_from || '2000-01-01', p.done_to) : null;
+    const list = rows.filter(r => {
+      const inf = info.get((r.order_no || '') + '|' + (r.sku || '')), st = ceoStage(r, inf);
+      if (!p.include_done && !p.stage && !dr && (r.is_done || r.cleanup_at)) return false;
+      if (p.stage && st !== p.stage) return false;
+      if (q && !(ceoNorm(r.order_no).includes(q) || ceoNorm(r.sku).includes(q))) return false;
+      if (who && ![r.master, r.tailor, r.mach_emb_person, r.hand_emb_person].some(x => String(x || '').toLowerCase().includes(who))) return false;
+      if (p.urgent_only && !r.urgent) return false;
+      if (p.overdue_only && !(r.urgent && r.urgent_due_date && !r.is_done && today > r.urgent_due_date)) return false;
+      if (cr) { const d = ceoDate(r.created_at); if (!d || d < cr.a || d >= cr.b) return false; }
+      if (dr) { const d = ceoDate(r.done_at); if (!d || d < dr.a || d >= dr.b || r.cleanup_at) return false; }
+      return true;
+    }).sort((a, b) => b.id - a.id);
+    const max = p.limit || 50;
+    return ceoText({ matches: list.length, shown: Math.min(max, list.length), lines: list.slice(0, max).map(r => ceoLine(r, info.get((r.order_no || '') + '|' + (r.sku || '')))) });
+  });
+
+  server.registerTool('order_details', { title: 'One order, everything', annotations: RO,
+    description: 'Everything about one order number: every line with stage, people, dates and notes; the order timeline; each SKU\'s fabrics from the register (codes, metres per piece, stock, FUSS status); and the fabric actually taken out of stock for this order.',
+    inputSchema: { order_no: z.string().describe('Order number, e.g. 17260') } }, async ({ order_no }) => {
+    const no = String(order_no).trim().replace(/^#/, '');
+    const recs = (await sbFetch('GET', `orders?order_no=eq.${encodeURIComponent(no)}&select=*&order=id.asc`)) || [];
+    if (!recs.length) return ceoText({ found: false, orderNo: no, note: 'No line with this order number in the tracker.' });
+    const info = new Map(); for (const r of recs) { try { info.set(r.sku, await getOrderLineInfo(r.order_no, r.sku)); } catch (e) {} }
+    let events = []; try { events = (await sbFetch('GET', `order_events?order_no=eq.${encodeURIComponent(no)}&select=at,kind,text,actor,sku&order=at.asc&limit=300`)) || []; } catch (e) {}
+    const skus = {}; for (const s of [...new Set(recs.map(r => r.sku).filter(Boolean))]) { try { const d = await doSkuFabrics({ sku: s }); skus[s] = d.found ? { fussStatus: d.status || 'not checked', noBarcode: d.missing, fabrics: d.lines.map(l => ({ part: l.part, code: l.code || null, qr: l.id, name: [l.name, l.color].filter(Boolean).join(' '), metresPerPiece: l.qty, unit: l.unit, inStock: l.stock })) } : { note: 'No SKU sheet in the register' }; } catch (e) { skus[s] = { error: e.message }; } }
+    let taken = null; try { const j = await fabRegCall('GET', { resource: 'history', action: 'order_uses', orders: no }); taken = (j.uses || []).map(u => ({ at: u.at, sku: u.sku || null, fabric: (u.code ? u.code + ' ' : '') + u.name, metres: u.qty, unit: u.unit, note: u.note || null })); } catch (e) { taken = 'Needs register update 54'; }
+    return ceoText({ found: true, orderNo: no, lines: recs.map(r => ceoLine(r, info.get(r.sku), true)), timeline: events.map(e => ({ at: e.at, what: e.text, by: e.actor || null, sku: e.sku || null })), skuFabrics: skus, fabricTakenOutOfStock: taken });
+  });
+
+  server.registerTool('staff_performance', { title: 'Masters, tailors and embroidery', annotations: RO,
+    description: 'For a date range (default last 30 days): per cutting master the lines given to them; per tailor the lines finished and average tailor working hours per line; per embroidery person their open lines; plus what each person has open right now.',
+    inputSchema: { from: z.string().optional().describe('YYYY-MM-DD'), to: z.string().optional().describe('YYYY-MM-DD') } }, async ({ from, to }) => {
+    const { rows, info } = await ceoOrders(); const R = ceoRange(from, to, 30);
+    const inR = v => { const d = ceoDate(v); return d && d >= R.a && d < R.b; };
+    const masters = {}, tailors = {}, emb = {};
+    const M = n => masters[n] = masters[n] || { assignedInRange: 0, openNow: 0 };
+    const T = n => tailors[n] = tailors[n] || { finishedInRange: 0, workHours: 0, openNow: 0 };
+    rows.forEach(r => {
+      if (r.cleanup_at) return;
+      const inf = info.get((r.order_no || '') + '|' + (r.sku || ''));
+      if (r.master) { if (inR(r.master_assigned_at)) M(r.master).assignedInRange++; if (!r.is_done && !r.tailor) M(r.master).openNow++; }
+      if (r.tailor) { if (r.is_done && inR(r.done_at)) { T(r.tailor).finishedInRange++; T(r.tailor).workHours += (inf && inf.ms || 0) / 36e5; } if (!r.is_done) T(r.tailor).openNow++; }
+      [['machine', r.mach_emb_person, r.machine_emb], ['hand', r.hand_emb_person, r.hand_emb]].forEach(([k, who, v]) => { if (who && ceoEmbRed(v) && !r.is_done) { const e = emb[who] = emb[who] || { machineOpen: 0, handOpen: 0 }; e[k + 'Open']++; } });
+    });
+    Object.values(tailors).forEach(t => { t.avgHoursPerLine = t.finishedInRange ? Math.round(t.workHours / t.finishedInRange * 10) / 10 : null; t.workHours = Math.round(t.workHours * 10) / 10; });
+    const sortBy = (o, k) => Object.fromEntries(Object.entries(o).sort((a, b) => b[1][k] - a[1][k]));
+    return ceoText({ from: R.from, to: R.to, masters: sortBy(masters, 'assignedInRange'), tailors: sortBy(tailors, 'finishedInRange'), embroidery: emb });
+  });
+
+  server.registerTool('fabric_stock', { title: 'Fabric stock and shortages', annotations: RO,
+    description: 'Fabric & SKU register stock: search by name, code, type or colour; or list low items. Also shows how many metres the open, not-yet-cut tracker lines need of each item (from each SKU\'s fabrics) and flags shortages.',
+    inputSchema: { search: z.string().optional().describe('Name, code, type or colour'), low_below: z.number().optional().describe('Only items with less than this many metres'), shortages_only: z.boolean().optional(), limit: z.number().int().min(1).max(300).optional() } }, async (p) => {
+    const reg = await ceoRegister(), inv = await doGetFabricInventory(); const { rows } = await ceoOrders();
+    const need = {}, lines = {};
+    rows.filter(r => !r.is_done && !r.cleanup_at && !r.master).forEach(r => { const ls = inv.skus[ceoNorm(r.sku)] || inv.skus[ceoBase(r.sku)] || []; ls.forEach(l => { need[l.id] = (need[l.id] || 0) + l.need; lines[l.id] = (lines[l.id] || 0) + 1; }); });
+    const q = String(p.search || '').toLowerCase();
+    let list = (reg.fabrics || []).map(f => { const n = Math.round((need[f.id] || 0) * 100) / 100, s = Number(f.stock) || 0;
+      return { code: f.code || null, qr: Number(f.id), name: f.name, colour: f.color_name || null, type: f.fabric_type || null, category: f.category || 'fabric', inStock: s, unit: f.unit || 'm', shelf: f.storage_location || null,
+        neededByOpenUncutLines: n || 0, openLinesUsingIt: lines[f.id] || 0, short: n > s ? Math.round((n - s) * 100) / 100 : 0 }; });
+    if (q) list = list.filter(f => [f.code, f.name, f.colour, f.type, String(f.qr)].some(x => String(x || '').toLowerCase().includes(q)));
+    if (p.low_below != null) list = list.filter(f => f.inStock < p.low_below);
+    if (p.shortages_only) list = list.filter(f => f.short > 0);
+    list.sort((a, b) => b.short - a.short || b.neededByOpenUncutLines - a.neededByOpenUncutLines || a.inStock - b.inStock);
+    const max = p.limit || 60;
+    return ceoText({ items: list.length, shortages: list.filter(f => f.short > 0).length, shown: Math.min(max, list.length), stock: list.slice(0, max) });
+  });
+
+  server.registerTool('fabric_issued', { title: 'Fabric issued to masters', annotations: RO,
+    description: 'For a date range (default last 30 days): every line given to a cutting master with the SKU\'s fabrics and metres, and the fabric taken out of stock in the register; with totals per master and per fabric.',
+    inputSchema: { from: z.string().optional(), to: z.string().optional(), master: z.string().optional(), rows_limit: z.number().int().min(0).max(500).optional() } }, async (p) => {
+    const R = ceoRange(p.from, p.to, 30);
+    const d = await doIssuedReport({ from: R.from, to: R.to });
+    if (!d.success) return ceoText({ error: d.error }, true);
+    let rows = d.rows || []; if (p.master) rows = rows.filter(r => String(r.master || '').toLowerCase().includes(p.master.toLowerCase()));
+    const byM = {}, byF = {};
+    rows.forEach(r => { const m = byM[r.master || '-'] = byM[r.master || '-'] || { lines: 0, metresTakenOut: 0 }; m.lines++;
+      (r.stock || r.uses || []).forEach(u => { const q = Number(u.qty || u.metres) || 0; m.metresTakenOut += q; const k = ((u.code ? u.code + ' ' : '') + (u.name || '')).trim() || '?'; byF[k] = Math.round(((byF[k] || 0) + q) * 100) / 100; }); });
+    Object.values(byM).forEach(m => { m.metresTakenOut = Math.round(m.metresTakenOut * 100) / 100; });
+    return ceoText({ from: R.from, to: R.to, lines: rows.length, perMaster: byM, metresPerFabric: Object.fromEntries(Object.entries(byF).sort((a, b) => b[1] - a[1])), rows: rows.slice(0, p.rows_limit == null ? 100 : p.rows_limit), note: d.regError || undefined });
+  });
+
+  server.registerTool('fuss_progress', { title: 'FUSS fabric approval progress', annotations: RO,
+    description: 'FUSS (fabric selection for every SKU): how many SKU sheets are approved, pending, ask Krishna, no fabric or not checked; parts still without a barcode; SKUs changed in the tracker/register waiting for review; and open tracker lines not yet cut whose SKU is not approved.',
+    inputSchema: { list: z.enum(['none', 'pending', 'ask', 'no_barcode', 'updated', 'not_checked']).optional().describe('Also list the SKUs in this group') } }, async ({ list }) => {
+    const reg = await ceoRegister(); const { rows } = await ceoOrders();
+    const f = ceoFuss(reg, rows.filter(r => !r.is_done && !r.cleanup_at));
+    const out = Object.assign({}, f.summary);
+    if (list === 'no_barcode') out.list = f.missing.slice(0, 300);
+    else if (list === 'updated') out.list = f.updated.slice(0, 300);
+    else if (list && list !== 'none') { const want = list === 'not_checked' ? '' : list; out.list = (reg.skus || []).filter(s => (s.fabric_status || '') === want).slice(0, 300).map(s => ({ sku: s.sku, name: s.name || null, note: s.fabric_note || null, at: s.fabric_checked_at || null })); }
+    return ceoText(out);
+  });
+
+  server.registerTool('sku_fabrics', { title: 'One SKU\'s fabrics', annotations: RO,
+    description: 'The fabrics of one SKU from the register (main, secondary, lining, piping, pleats...): code, metres per piece, stock now, alternatives, FUSS status and parts without a barcode.',
+    inputSchema: { sku: z.string() } }, async ({ sku }) => ceoText(await doSkuFabrics({ sku })));
+
+  server.registerTool('online_orders', { title: 'Online orders waiting', annotations: RO,
+    description: 'Shop orders (Shopify / Dousideh) that are not fulfilled yet: count per store, how many are not in the production tracker, and the oldest ones.',
+    inputSchema: { limit: z.number().int().min(1).max(100).optional() } }, async ({ limit }) => {
+    const d = await doShopList({});
+    if (!d.success) return ceoText({ error: d.error }, true);
+    const open = (d.orders || []).filter(o => !o.cancelledAt && !o.closed && o.ful !== 'FULFILLED');
+    const per = {}; open.forEach(o => { const s = per[o.storeName || o.store] = per[o.storeName || o.store] || { unfulfilled: 0, notInTracker: 0 }; s.unfulfilled++; if (!(o.trk || []).length) s.notInTracker++; });
+    const oldest = open.slice().sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt)).slice(0, limit || 20)
+      .map(o => ({ order: o.name, store: o.storeName, created: o.createdAt, ageDays: ceoDays(new Date(o.createdAt), new Date()), inTracker: (o.trk || []).length ? ((o.trk.every(t => t.done) ? 'done' : 'in production')) : 'not in tracker', items: (o.items || []).filter(i => i.left > 0).map(i => (i.sku || i.title) + ' x' + i.left) }));
+    return ceoText({ unfulfilledOrders: open.length, perStore: per, oldest, errors: d.errors && d.errors.length ? d.errors : undefined });
+  });
+
+  // ---------- actions ----------
+  const ACT = { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false };
+  server.registerTool('add_order_note', { title: 'Add a note to an order', annotations: ACT,
+    description: 'Add an internal note from the CEO to an order\'s timeline in the tracker (staff see it in the order history). Ask for a clear yes first.',
+    inputSchema: { order_no: z.string(), note: z.string().min(2).max(1000), sku: z.string().optional() } }, async ({ order_no, note, sku }) => {
+    const no = String(order_no).trim().replace(/^#/, '');
+    const recs = (await sbFetch('GET', `orders?order_no=eq.${encodeURIComponent(no)}&select=id,order_no,sku&order=id.asc`)) || [];
+    if (!recs.length) return ceoText({ error: 'No order ' + no + ' in the tracker.' }, true);
+    const r = (sku && recs.find(x => ceoNorm(x.sku) === ceoNorm(sku))) || recs[0];
+    await sbFetch('POST', 'order_events', { order_id: r.id, order_no: r.order_no, sku: sku ? r.sku : null, kind: 'note', text: 'CEO note: ' + note, actor: 'CEO (Claude)', at: new Date().toISOString() }, { Prefer: 'return=minimal' });
+    return ceoText({ ok: true, orderNo: no, added: 'CEO note: ' + note });
+  });
+  server.registerTool('set_urgent', { title: 'Mark an order urgent / not urgent', annotations: ACT,
+    description: 'Mark the open lines of an order (or one SKU of it) urgent with a "produce by" date, or remove urgent. Ask for a clear yes first.',
+    inputSchema: { order_no: z.string(), urgent: z.boolean(), produce_by: z.string().optional().describe('YYYY-MM-DD, needed when urgent is true'), sku: z.string().optional() } }, async ({ order_no, urgent, produce_by, sku }) => {
+    if (urgent && !/^\d{4}-\d{2}-\d{2}$/.test(String(produce_by || ''))) return ceoText({ error: 'Give the produce-by date as YYYY-MM-DD.' }, true);
+    const no = String(order_no).trim().replace(/^#/, '');
+    let recs = ((await sbFetch('GET', `orders?order_no=eq.${encodeURIComponent(no)}&select=id,order_no,sku,is_done&order=id.asc`)) || []).filter(r => !r.is_done);
+    if (sku) recs = recs.filter(r => ceoNorm(r.sku) === ceoNorm(sku) || ceoBase(r.sku) === ceoBase(sku));
+    if (!recs.length) return ceoText({ error: 'No open line for order ' + no + (sku ? ' / SKU ' + sku : '') + '.' }, true);
+    for (const r of recs) {
+      await sbUpdate('orders', r.id, { urgent: !!urgent, urgent_due_date: urgent ? produce_by : null });
+      await sbFetch('POST', 'order_events', { order_id: r.id, order_no: r.order_no, sku: r.sku, kind: 'edited', text: urgent ? 'Marked urgent by the CEO - produce by ' + produce_by : 'Urgent removed by the CEO', actor: 'CEO (Claude)', at: new Date().toISOString() }, { Prefer: 'return=minimal' }).catch(() => {});
+    }
+    _ceoCache.at = 0;
+    return ceoText({ ok: true, orderNo: no, lines: recs.map(r => r.sku), urgent: !!urgent, produceBy: urgent ? produce_by : null });
+  });
+  server.registerTool('confirm_sku_fabrics', { title: 'Confirm a SKU\'s fabrics in FUSS', annotations: ACT,
+    description: 'Approve a SKU\'s fabrics in FUSS exactly as they are on the register sheet (or FUSS\'s pending choice). Use sku_fabrics first and show them, then ask for a clear yes.',
+    inputSchema: { sku: z.string() } }, async ({ sku }) => {
+    const d = await doSkuLineEdit('skuConfirm', { sku, authenticatedName: 'CEO' });
+    return ceoText(d.success ? { ok: true, sku, note: 'Approved in FUSS' } : { error: d.error }, !d.success);
+  });
+  return server;
+}
+app.post('/ceo-mcp/:key', async (req, res) => {
+  if (!CEO_KEY || CEO_KEY.length < 24) return res.status(503).json({ jsonrpc: '2.0', error: { code: -32001, message: 'The CEO connector is not set up: add CEO_MCP_KEY (24+ characters) on Render.' }, id: null });
+  const a = Buffer.from(String(req.params.key || '')), b = Buffer.from(CEO_KEY);
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return res.status(401).json({ jsonrpc: '2.0', error: { code: -32001, message: 'Unauthorized' }, id: null });
+  try {
+    const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
+    res.on('close', () => transport.close());
+    const s = buildCeoMcpServer();
+    await s.connect(transport);
+    await transport.handleRequest(req, res, req.body);
+  } catch (err) {
+    console.error('CEO MCP error:', err);
+    if (!res.headersSent) res.status(500).json({ jsonrpc: '2.0', error: { code: -32603, message: 'Internal error: ' + err.message }, id: null });
+  }
+});
+app.get('/ceo-mcp/:key', (req, res) => res.status(405).set('Allow', 'POST').json({ jsonrpc: '2.0', error: { code: -32000, message: 'Use POST (MCP streamable HTTP).' }, id: null }));
+
 app.listen(PORT, () => {
   console.log(`Production Tracker backend listening on port ${PORT}`);
 });
