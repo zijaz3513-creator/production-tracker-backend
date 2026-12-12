@@ -745,7 +745,7 @@ app.use(
   cors({
     origin: ALLOWED_ORIGINS.includes('*') ? true : ALLOWED_ORIGINS,
     methods: ['GET', 'POST'],
-    allowedHeaders: ['Content-Type']
+    allowedHeaders: ['Content-Type', 'Authorization', 'x-api-key', 'Mcp-Session-Id', 'Mcp-Protocol-Version']
   })
 );
 
@@ -6169,10 +6169,19 @@ function buildCeoMcpServer() {
   });
   return server;
 }
-app.post('/ceo-mcp/:key', async (req, res) => {
+// Release 106: the key is accepted in the link (/ceo-mcp/<key>), as "Authorization: Bearer <key>", as an x-api-key header,
+// or as ?key= / ?token= - for apps (e.g. Muse) that keep the token apart from the URL. Spaces, quotes and a pasted full link are tolerated.
+function ceoKeyOf(req) {
+  const clean = v => { let t = String(v || '').trim().replace(/^bearer\s+/i, '').trim().replace(/^["']+|["']+$/g, '').trim(); const m = t.match(/ceo-mcp\/([^\/?#\s]+)/); if (m) t = m[1]; return t; };
+  const cands = [req.params.key, req.headers.authorization, req.headers['x-api-key'], req.headers['api-key'], req.headers['x-auth-token'], req.query.key, req.query.token, req.query.api_key].map(clean).filter(Boolean);
+  return cands;
+}
+app.post(['/ceo-mcp', '/ceo-mcp/:key'], async (req, res) => {
   if (!CEO_KEY || CEO_KEY.length < 24) return res.status(503).json({ jsonrpc: '2.0', error: { code: -32001, message: 'The CEO connector is not set up: add CEO_MCP_KEY (24+ characters) on Render.' }, id: null });
-  const a = Buffer.from(String(req.params.key || '')), b = Buffer.from(CEO_KEY);
-  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return res.status(401).json({ jsonrpc: '2.0', error: { code: -32001, message: 'Unauthorized' }, id: null });
+  const b = Buffer.from(CEO_KEY);
+  const ok = ceoKeyOf(req).some(k => { const a = Buffer.from(k); return a.length === b.length && crypto.timingSafeEqual(a, b); });
+  if (!ok) { console.warn('CEO MCP: key rejected (sent in: ' + ['path', 'authorization', 'x-api-key', 'query'].filter((w, i) => [req.params.key, req.headers.authorization, req.headers['x-api-key'], req.query.key || req.query.token][i]).join(', ') + ')');
+    return res.status(401).json({ jsonrpc: '2.0', error: { code: -32001, message: 'Unauthorized - send the CEO_MCP_KEY in the link (/ceo-mcp/<key>) or as Authorization: Bearer <key>.' }, id: null }); }
   try {
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
     res.on('close', () => transport.close());
@@ -6184,7 +6193,7 @@ app.post('/ceo-mcp/:key', async (req, res) => {
     if (!res.headersSent) res.status(500).json({ jsonrpc: '2.0', error: { code: -32603, message: 'Internal error: ' + err.message }, id: null });
   }
 });
-app.get('/ceo-mcp/:key', (req, res) => res.status(405).set('Allow', 'POST').json({ jsonrpc: '2.0', error: { code: -32000, message: 'Use POST (MCP streamable HTTP).' }, id: null }));
+app.get(['/ceo-mcp', '/ceo-mcp/:key'], (req, res) => res.status(405).set('Allow', 'POST').json({ jsonrpc: '2.0', error: { code: -32000, message: 'Use POST (MCP streamable HTTP).' }, id: null }));
 
 app.listen(PORT, () => {
   console.log(`Production Tracker backend listening on port ${PORT}`);
