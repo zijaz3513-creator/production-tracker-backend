@@ -2587,7 +2587,7 @@ async function doEmbAdminReceive(params) {
   if (['DONE', 'GREEN'].indexOf(cur) !== -1 && rec.mach_emb_person === 'Abdullah' && !params.skipDriver) return { success: false, error: 'Waiting for the driver to pick this up from Abdullah first (admin can use “Receive without driver”).', needsDriver: true };
   if (['DONE', 'GREEN', 'BACK'].indexOf(cur) === -1) return { success: false, error: 'Machine embroidery is not finished yet.' };
   if (rec.mach_emb_person === 'Abdullah' && !params.extraFabric) return { success: false, error: 'Record the extra fabric that came back from Abdullah first (or choose “No extra fabric”).' };
-  const value = 'AREC|' + embStampNow();
+  const value = 'AREC|' + embStampNow() + embDoneTail(rec.machine_emb);
   await sbUpdate('orders', row - 2, { machine_emb: value });
   pushShopifyUpdate(rec.order_no, 'Machine embroidery — received by admin');
   return { success: true, kind: 'mach', person: rec.mach_emb_person, value };
@@ -2745,7 +2745,7 @@ async function doEmbMasterReceive(params) {
     const mcur = parseEmbValue(rec.machine_emb).code;
     if (mcur === 'MREC') return { success: true, already: true, kind: 'mach' };
     if (['DONE', 'GREEN'].indexOf(mcur) === -1) return { success: false, error: 'Machine embroidery is not finished yet.' };
-    const mvalue = 'MREC|' + embStampNow();
+    const mvalue = 'MREC|' + embStampNow() + embDoneTail(rec.machine_emb);
     await sbUpdate('orders', row - 2, { machine_emb: mvalue });
     pushShopifyUpdate(rec.order_no, 'Machine embroidery — received by master');
     return { success: true, kind: 'mach', person: rec.mach_emb_person, value: mvalue };
@@ -2753,7 +2753,7 @@ async function doEmbMasterReceive(params) {
   const cur = parseEmbValue(rec.hand_emb).code;
   if (cur === 'MREC') return { success: true, already: true, kind: 'hand' };
   if (['DONE', 'GREEN'].indexOf(cur) === -1) return { success: false, error: 'Hand embroidery is not finished yet.' };
-  const value = 'MREC|' + embStampNow();
+  const value = 'MREC|' + embStampNow() + embDoneTail(rec.hand_emb);
   await sbUpdate('orders', row - 2, { hand_emb: value });
   pushShopifyUpdate(rec.order_no, 'Hand embroidery — received by master');
   return { success: true, kind: 'hand', person: rec.hand_emb_person, value };
@@ -2784,8 +2784,18 @@ function parseEmbValue(val) {
   if (code === 'WORK')  return { code, stamp: p[1] || '', accumMs: Number(p[2]) || 0, runSince: Number(p[3]) || 0 };
   if (code === 'PAUSE') return { code, stamp: p[1] || '', accumMs: Number(p[2]) || 0, reason: p[3] || '' };
   if (code === 'DONE')  return { code, stamp: p[1] || '', totalMs: Number(p[2]) || 0 };
-  if (code === 'TRANSIT' || code === 'BACK') return { code, stamp: p[1] || '', driver: p[2] || '' };
+  if (code === 'TRANSIT') return { code, stamp: p[1] || '', driver: p[2] || '' };
+  // Release 107: after Done the finish time + working time travel along (BACK|stamp|driver|doneStamp|totalMs, AREC/MREC|stamp|doneStamp|totalMs)
+  if (code === 'BACK') return { code, stamp: p[1] || '', driver: p[2] || '', doneStamp: p[3] || '', totalMs: Number(p[4]) || 0 };
+  if (code === 'AREC' || code === 'MREC') return { code, stamp: p[1] || '', doneStamp: p[2] || '', totalMs: Number(p[3]) || 0 };
   return { code, stamp: p[1] || '' };
+}
+// Release 107: "|doneStamp|totalMs" of the finished embroidery, kept when the piece moves on (driver / admin / master receive)
+function embDoneTail(val) {
+  const p = parseEmbValue(val);
+  if (p.code === 'DONE') return '|' + p.stamp + '|' + (p.totalMs || 0);
+  if ((p.code === 'BACK' || p.code === 'AREC' || p.code === 'MREC') && (p.doneStamp || p.totalMs)) return '|' + (p.doneStamp || '') + '|' + (p.totalMs || 0);
+  return '';
 }
 // Server-side guard: an embroidery desk may only touch its own kind.
 function embKindFor(params) {
@@ -2968,7 +2978,7 @@ async function doDriverPickup(params) {
     if (isDrvCaller && rec.driver_name && rec.driver_name !== driver) { skipped.push(Object.assign(base, { error: 'Assigned to ' + rec.driver_name + ', not you.' })); continue; }
     let value = null, dir = '';
     if (['NEED', 'RED'].indexOf(p.code) !== -1) { value = `TRANSIT|${embStampNow()}|${driver}`; dir = 'to'; }
-    else if (['DONE', 'GREEN'].indexOf(p.code) !== -1) { value = `BACK|${embStampNow()}|${driver}`; dir = 'back'; }
+    else if (['DONE', 'GREEN'].indexOf(p.code) !== -1) { value = `BACK|${embStampNow()}|${driver}` + embDoneTail(rec.machine_emb); dir = 'back'; }
     else if (p.code === 'TRANSIT' || p.code === 'BACK') { skipped.push(Object.assign(base, { error: 'Already on the road' + (p.driver ? ' with ' + p.driver : '') + '.' })); continue; }
     else { skipped.push(Object.assign(base, { error: ['RCVD', 'WORK', 'PAUSE'].indexOf(p.code) !== -1 ? 'Abdullah is still working on this one.' : 'Not ready for the driver.' })); continue; }
     await sbUpdate('orders', rec.id, Object.assign({ machine_emb: value }, isDrvCaller && !rec.driver_name ? { driver_name: driver } : {}));
@@ -5659,6 +5669,48 @@ async function sbSql(query) {
   return j;
 }
 // ---- staging + log (app_config) ----
+// Release 107: pieces that already moved on (BACK / AREC / MREC) lost their working time - rebuild it once from the
+// order history (machine: started/resumed -> paused/finished events; hand: the parts table).
+async function embTimesBackfill() {
+  try {
+    if (await cfgGet('emb_times_backfill_v1')) return;
+    const recs = (await sbSelectAll('orders', 'id')).filter(r => !isBlankOrder_(r));
+    const need = r => ['machine_emb', 'hand_emb'].filter(c => /^(BACK|AREC|MREC)\|/.test(r[c] || '') && !embDoneTail(r[c]));
+    const todo = recs.filter(r => need(r).length);
+    const fmt = ms => new Date(ms).toLocaleString('en-GB', { day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' });
+    let fixed = 0;
+    for (let i = 0; i < todo.length; i += 80) {
+      const chunk = todo.slice(i, i + 80), ids = chunk.map(r => r.id).join(',');
+      const ev = (await sbFetch('GET', `order_events?order_id=in.(${ids})&kind=eq.embroidery&select=order_id,at,text&order=at.asc&limit=20000`)) || [];
+      let parts = []; try { parts = (await sbFetch('GET', `hand_emb_parts?order_id=in.(${ids})&select=order_id,started_at,finished_at,status`)) || []; } catch (e) {}
+      for (const r of chunk) {
+        const patch = {};
+        for (const col of need(r)) {
+          let total = 0, doneAt = 0;
+          if (col === 'machine_emb') {
+            let run = 0;
+            ev.filter(e => e.order_id === r.id && /^Machine embroidery\b/.test(e.text || '')).forEach(e => {
+              const t = Date.parse(e.at), x = e.text;
+              if (/— (work started|resumed)/.test(x)) { if (!run) run = t; }
+              else if (/— (paused|finished)/.test(x)) { if (run) { total += Math.max(0, t - run); run = 0; } if (/— finished/.test(x)) doneAt = t; }
+            });
+          } else {
+            const ps = parts.filter(p => p.order_id === r.id && p.started_at);
+            if (ps.length && ps.every(p => p.status === 'done')) { const first = Math.min(...ps.map(p => Date.parse(p.started_at))); doneAt = Math.max(...ps.map(p => Date.parse(p.finished_at || p.started_at))); total = Math.max(0, doneAt - first); }
+          }
+          if (!total && !doneAt) continue;
+          const pp = String(r[col]).split('|'), head = pp[0] === 'BACK' ? pp.slice(0, 3) : pp.slice(0, 2);
+          while (head.length < (pp[0] === 'BACK' ? 3 : 2)) head.push('');
+          patch[col] = head.join('|') + '|' + (doneAt ? fmt(doneAt) : '') + '|' + Math.round(total);
+        }
+        if (Object.keys(patch).length) { await sbUpdate('orders', r.id, patch); fixed++; }
+      }
+    }
+    await cfgSet('emb_times_backfill_v1', { at: new Date().toISOString(), checked: todo.length, fixed });
+    console.log('Embroidery times rebuilt for ' + fixed + ' of ' + todo.length + ' pieces');
+  } catch (e) { console.error('Embroidery time backfill:', e.message); }
+}
+setTimeout(embTimesBackfill, 20000);
 async function cfgGet(key) { const r = await sbFetch('GET', `app_config?key=eq.${encodeURIComponent(key)}&select=value&limit=1`); if (!r || !r[0]) return null; try { return JSON.parse(r[0].value); } catch (e) { return null; } }
 async function cfgSet(key, val) { await sbFetch('POST', 'app_config', { key, value: JSON.stringify(val) }, { Prefer: 'resolution=merge-duplicates,return=minimal' }); }
 async function devLog(entry) { const l = (await cfgGet('dev_log')) || []; l.unshift(Object.assign({ at: new Date().toISOString() }, entry)); await cfgSet('dev_log', l.slice(0, 80)); }
