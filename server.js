@@ -2466,8 +2466,10 @@ async function doUpdateMachEmb(params) {
       ? parseFloat(metersReceivedRaw) : null;
     patch.mach_emb_meters_received = metersReceived;
 
-    const existing = await sbFetch('GET', `orders?id=eq.${row - 2}&select=mach_emb_meters_sent`);
+    const existing = await sbFetch('GET', `orders?id=eq.${row - 2}&select=mach_emb_meters_sent,machine_emb,mach_emb_person`);
     const sentVal = (existing && existing[0]) ? existing[0].mach_emb_meters_sent : null;
+    // Release 108: "Receive" in Edit Order keeps who did it and the desk's working time
+    if (existing && existing[0]) { patch.machine_emb = value.split('|').slice(0, 2).join('|') + embDoneTail(existing[0].machine_emb); patch.mach_emb_person = existing[0].mach_emb_person || null; }
     if (sentVal != null && metersReceived != null) {
       match = (Number(sentVal) === Number(metersReceived));
     }
@@ -2787,14 +2789,14 @@ function parseEmbValue(val) {
   if (code === 'TRANSIT') return { code, stamp: p[1] || '', driver: p[2] || '' };
   // Release 107: after Done the finish time + working time travel along (BACK|stamp|driver|doneStamp|totalMs, AREC/MREC|stamp|doneStamp|totalMs)
   if (code === 'BACK') return { code, stamp: p[1] || '', driver: p[2] || '', doneStamp: p[3] || '', totalMs: Number(p[4]) || 0 };
-  if (code === 'AREC' || code === 'MREC') return { code, stamp: p[1] || '', doneStamp: p[2] || '', totalMs: Number(p[3]) || 0 };
+  if (code === 'AREC' || code === 'MREC' || code === 'GREEN') return { code, stamp: p[1] || '', doneStamp: p[2] || '', totalMs: Number(p[3]) || 0 };
   return { code, stamp: p[1] || '' };
 }
 // Release 107: "|doneStamp|totalMs" of the finished embroidery, kept when the piece moves on (driver / admin / master receive)
 function embDoneTail(val) {
   const p = parseEmbValue(val);
   if (p.code === 'DONE') return '|' + p.stamp + '|' + (p.totalMs || 0);
-  if ((p.code === 'BACK' || p.code === 'AREC' || p.code === 'MREC') && (p.doneStamp || p.totalMs)) return '|' + (p.doneStamp || '') + '|' + (p.totalMs || 0);
+  if ((p.code === 'BACK' || p.code === 'AREC' || p.code === 'MREC' || p.code === 'GREEN') && (p.doneStamp || p.totalMs)) return '|' + (p.doneStamp || '') + '|' + (p.totalMs || 0);
   return '';
 }
 // Server-side guard: an embroidery desk may only touch its own kind.
@@ -3347,7 +3349,12 @@ async function doUpdateHandEmb(params) {
   if (!/^(NEED|RED|GREEN|SKIP)\|/.test(value || '')) {
     return { success: false, error: 'Invalid hand embroidery value format.' };
   }
-  await sbUpdate('orders', row - 2, { hand_emb: value, hand_emb_person: value.startsWith('RED|') ? ((params.person || '').toString() || null) : null });
+  const hpatch = { hand_emb: value, hand_emb_person: value.startsWith('RED|') ? ((params.person || '').toString() || null) : null };
+  if (value.startsWith('GREEN|')) {   // Release 108: keep who did it and the working time
+    const ex = ((await sbFetch('GET', `orders?id=eq.${row - 2}&select=hand_emb,hand_emb_person`)) || [])[0];
+    if (ex) { hpatch.hand_emb = value.split('|').slice(0, 2).join('|') + embDoneTail(ex.hand_emb); hpatch.hand_emb_person = ex.hand_emb_person || null; }
+  }
+  await sbUpdate('orders', row - 2, hpatch);
   if (/^(NEED|RED|SKIP)\|/.test(value)) await deleteHandParts(row - 2);   // Release 100: a new round starts without old parts
   if (value.startsWith('NEED|')) notifyHandDesk('Hand embroidery needed', 'Order ' + (await getOrderNo(row)) + ' needs hand embroidery.');
   return { success: true };
@@ -5673,32 +5680,35 @@ async function sbSql(query) {
 // order history (machine: started/resumed -> paused/finished events; hand: the parts table).
 async function embTimesBackfill() {
   try {
-    if (await cfgGet('emb_times_backfill_v1')) return;
+    if (await cfgGet('emb_times_backfill_v2')) return;
     const recs = (await sbSelectAll('orders', 'id')).filter(r => !isBlankOrder_(r));
-    const need = r => ['machine_emb', 'hand_emb'].filter(c => /^(BACK|AREC|MREC)\|/.test(r[c] || '') && !embDoneTail(r[c]));
+    const need = r => ['machine_emb', 'hand_emb'].filter(c => /^(BACK|AREC|MREC|GREEN|DONE)\|/.test(r[c] || '') && ((!/^DONE\|/.test(r[c]) && !embDoneTail(r[c])) || !r[c === 'machine_emb' ? 'mach_emb_person' : 'hand_emb_person']));
     const todo = recs.filter(r => need(r).length);
     const fmt = ms => new Date(ms).toLocaleString('en-GB', { day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' });
     let fixed = 0;
     for (let i = 0; i < todo.length; i += 80) {
       const chunk = todo.slice(i, i + 80), ids = chunk.map(r => r.id).join(',');
       const ev = (await sbFetch('GET', `order_events?order_id=in.(${ids})&kind=eq.embroidery&select=order_id,at,text&order=at.asc&limit=20000`)) || [];
-      let parts = []; try { parts = (await sbFetch('GET', `hand_emb_parts?order_id=in.(${ids})&select=order_id,started_at,finished_at,status`)) || []; } catch (e) {}
+      let parts = []; try { parts = (await sbFetch('GET', `hand_emb_parts?order_id=in.(${ids})&select=order_id,person,started_at,finished_at,status`)) || []; } catch (e) {}
       for (const r of chunk) {
         const patch = {};
         for (const col of need(r)) {
-          let total = 0, doneAt = 0;
+          let total = 0, doneAt = 0, who = '';
           if (col === 'machine_emb') {
             let run = 0;
             ev.filter(e => e.order_id === r.id && /^Machine embroidery\b/.test(e.text || '')).forEach(e => {
-              const t = Date.parse(e.at), x = e.text;
+              const t = Date.parse(e.at), x = e.text, wm = x.match(/^Machine embroidery \(([^)]+)\)/); if (wm) who = wm[1];
               if (/— (work started|resumed)/.test(x)) { if (!run) run = t; }
               else if (/— (paused|finished)/.test(x)) { if (run) { total += Math.max(0, t - run); run = 0; } if (/— finished/.test(x)) doneAt = t; }
             });
           } else {
             const ps = parts.filter(p => p.order_id === r.id && p.started_at);
+            who = [...new Set(parts.filter(p => p.order_id === r.id && p.person).map(p => p.person))].join(' + ');
             if (ps.length && ps.every(p => p.status === 'done')) { const first = Math.min(...ps.map(p => Date.parse(p.started_at))); doneAt = Math.max(...ps.map(p => Date.parse(p.finished_at || p.started_at))); total = Math.max(0, doneAt - first); }
           }
-          if (!total && !doneAt) continue;
+          const pcol = col === 'machine_emb' ? 'mach_emb_person' : 'hand_emb_person';
+          if (who && !r[pcol]) patch[pcol] = who;
+          if (/^DONE\|/.test(r[col]) || embDoneTail(r[col]) || (!total && !doneAt)) continue;
           const pp = String(r[col]).split('|'), head = pp[0] === 'BACK' ? pp.slice(0, 3) : pp.slice(0, 2);
           while (head.length < (pp[0] === 'BACK' ? 3 : 2)) head.push('');
           patch[col] = head.join('|') + '|' + (doneAt ? fmt(doneAt) : '') + '|' + Math.round(total);
@@ -5706,7 +5716,7 @@ async function embTimesBackfill() {
         if (Object.keys(patch).length) { await sbUpdate('orders', r.id, patch); fixed++; }
       }
     }
-    await cfgSet('emb_times_backfill_v1', { at: new Date().toISOString(), checked: todo.length, fixed });
+    await cfgSet('emb_times_backfill_v2', { at: new Date().toISOString(), checked: todo.length, fixed });
     console.log('Embroidery times rebuilt for ' + fixed + ' of ' + todo.length + ' pieces');
   } catch (e) { console.error('Embroidery time backfill:', e.message); }
 }
