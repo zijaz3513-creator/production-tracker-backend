@@ -1387,6 +1387,8 @@ async function logLineEvent(orderNo, sku, kind, text, actor) {
 }
 
 const EMB_WORD = { mach: 'Machine embroidery', hand: 'Hand embroidery' };
+// Release 109: " (took 1h 5m)" from the working time carried along after Done (AREC / MREC / BACK / GREEN |doneStamp|totalMs)
+function embTookText(value) { const ms = parseEmbValue(value).totalMs; return ms ? ' (took ' + fmtWorkedMs(ms) + ')' : ''; }
 function describeEmbValue(kindWord, value, params) {
   const code = (value || '').split('|')[0];
   if (value === 'CLEAR') return ['embroidery', `${kindWord} — reset`];
@@ -1422,8 +1424,8 @@ function describeAction(action, p, result) {
     case 'setEmbPerson': return ['embroidery', result.person ? `Machine embroidery — admin chose ${result.person}` : 'Machine embroidery — person cleared'];
     case 'embReady': return ['embroidery', 'Hand embroidery — cutting done, ready for hand embroidery (Akil)' + (result.totalMs ? ` · master cutting time stopped (${Math.max(1, Math.round(result.totalMs / 60000))} min)` : '')];
     case 'embAssignWorker': return ['embroidery', `Hand embroidery — assigned to ${result.person}`];
-    case 'embAdminReceive': return ['embroidery', `Machine embroidery — admin received it back from ${result.person || 'Abdullah'}`];
-    case 'embMasterReceive': return ['embroidery', `${result.kind === 'mach' ? 'Machine' : 'Hand'} embroidery — master received the item${result.person ? ' from ' + result.person : ''}`];
+    case 'embAdminReceive': return ['embroidery', `Machine embroidery — admin received it back from ${result.person || 'Abdullah'}${embTookText(result.value)}`];
+    case 'embMasterReceive': return ['embroidery', `${result.kind === 'mach' ? 'Machine' : 'Hand'} embroidery — master received the item${result.person ? ' from ' + result.person : ''}${embTookText(result.value)}`];
     case 'embReceive': return result.already ? null : ['embroidery', `${kindWord} — received at the embroidery desk`];
     case 'embStart': return result.already ? null : ['embroidery', `${kindWord}${result.person ? ' (' + result.person + ')' : ''} — work started`];
     case 'embPause': return ['embroidery', `${kindWord}${result.person ? ' (' + result.person + ')' : ''} — paused (${p.reason})`];
@@ -5334,16 +5336,25 @@ async function doAtelierGetWorkingTimeConfig() {
 // fields rather than row numbers and raw positional arrays.
 // ============================================================
 
+// Release 109: every stored code is recognised (SENT / READY / TRANSIT / BACK / AREC / MREC were read as "not started")
+// and the working time carried along after Done (|doneStamp|totalMs) is shown.
+const EMB_LABEL_CODES = ['NEED', 'RED', 'RCVD', 'WORK', 'PAUSE', 'DONE', 'GREEN', 'SKIP', 'SENT', 'READY', 'TRANSIT', 'BACK', 'AREC', 'MREC'];
 function embLabel(raw) {
-  const m = (raw || '').match(/^(NEED|RED|RCVD|WORK|PAUSE|DONE|GREEN|SKIP)\|([^|]*)(?:\|([^|]*))?(?:\|([^|]*))?/);
-  if (!m) return 'not started';
-  switch (m[1]) {
+  const p = parseEmbValue(raw);
+  if (EMB_LABEL_CODES.indexOf(p.code) === -1 || (raw || '').toString().indexOf('|') === -1) return 'not started';
+  const took = p.totalMs ? ' (took ' + fmtWorkedMs(p.totalMs) + ')' : '';
+  switch (p.code) {
     case 'SKIP': return 'not needed';
     case 'NEED': case 'RED': return 'needs embroidery';
-    case 'RCVD': return 'received — not started (' + m[2] + ')';
-    case 'WORK': return 'working — started ' + m[2];
-    case 'PAUSE': return 'paused — ' + (m[4] || 'no reason') ;
-    default: return 'done ' + m[2];
+    case 'SENT': case 'READY': return 'sent to embroidery — not started (' + p.stamp + ')';
+    case 'TRANSIT': return 'on the way to embroidery' + (p.driver ? ' with ' + p.driver : '') + ' (' + p.stamp + ')';
+    case 'RCVD': return 'received — not started (' + p.stamp + ')';
+    case 'WORK': return 'working — started ' + p.stamp;
+    case 'PAUSE': return 'paused — ' + (p.reason || 'no reason') ;
+    case 'BACK': return 'done ' + (p.doneStamp || p.stamp) + took + ' — on the way back' + (p.driver ? ' with ' + p.driver : '') + ' (' + p.stamp + ')';
+    case 'AREC': return 'done ' + (p.doneStamp || p.stamp) + took + ' — received by admin (' + p.stamp + ')';
+    case 'MREC': return 'done ' + (p.doneStamp || p.stamp) + took + ' — received by master (' + p.stamp + ')';
+    default: return 'done ' + (p.doneStamp || p.stamp) + took;   // DONE / GREEN
   }
 }
 
