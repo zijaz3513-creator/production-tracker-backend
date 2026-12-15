@@ -294,10 +294,10 @@ const MAX_FABRIC_SLOTS = 6;
 
 // Which actions each role may call. Admin bypasses this check entirely.
 const ROLE_PERMISSIONS = {
-  inventory: ['getOrders', 'handPartsList', 'getOrder', 'getOrderByOrderNo', 'getOrderTimeline', 'updateOrderDetails', 'updateFabric', 'updateFabricDetails', 'setSkuFabric', 'skuLineSet', 'skuLineRemove', 'skuConfirm', 'fabricStockList', 'updateMachEmb', 'updateHandEmb', 'markDone'],
-  master: ['getOrders', 'handPartsList', 'getOrder', 'getOrderByOrderNo', 'getOrderTimeline', 'updateTailor', 'sendOrderEmb', 'embReady', 'embMasterReceive', 'masterStart', 'masterPause', 'masterResume', 'masterFinish'], // masters can no longer return / reject — only QC rejects
+  inventory: ['getOrders', 'handPartsList', 'getOrder', 'getOrderByOrderNo', 'getOrderTimeline', 'orderNotesList', 'orderNoteAdd', 'updateOrderDetails', 'updateFabric', 'updateFabricDetails', 'setSkuFabric', 'skuLineSet', 'skuLineRemove', 'skuConfirm', 'fabricStockList', 'updateMachEmb', 'updateHandEmb', 'markDone'],
+  master: ['getOrders', 'handPartsList', 'getOrder', 'getOrderByOrderNo', 'getOrderTimeline', 'orderNotesList', 'updateTailor', 'sendOrderEmb', 'embReady', 'embMasterReceive', 'masterStart', 'masterPause', 'masterResume', 'masterFinish'], // masters can no longer return / reject — only QC rejects
   tailor: [
-    'getOrders', 'getOrder', 'getOrderByOrderNo', 'getOrderTimeline', 'markDone', 'sendOrderEmb', 'getSamples', 'markSampleDone', 'sendSampleEmb',
+    'getOrders', 'getOrder', 'getOrderByOrderNo', 'getOrderTimeline', 'orderNotesList', 'markDone', 'sendOrderEmb', 'getSamples', 'markSampleDone', 'sendSampleEmb',
     // Aeon Workstation — tailor floor
     'atelierMyOrders', 'atelierStartJob', 'atelierPauseJob', 'atelierResumeJob', 'atelierFinishJob', // tailors can no longer return a job — only QC rejects
     
@@ -315,9 +315,9 @@ const ROLE_PERMISSIONS = {
   ],
   // Order embroidery desks: scan to receive, scan to start the timer, then
   // pause / finish / return. Each role is locked to its own kind server-side.
-  handemb: ['getOrders', 'getOrder', 'getOrderByOrderNo', 'getOrderTimeline', 'getSamples', 'receiveSampleEmb', 'embReceive', 'embAssignWorker', 'embStart', 'embPause', 'embResume', 'embFinish', 'embReturn', 'handPartsList', 'handPartStart', 'handPartPause', 'handPartResume', 'handPartFinish', 'handSplit', 'handPartAdd', 'handPartReassign', 'handPartRemove'],
+  handemb: ['getOrders', 'getOrder', 'getOrderByOrderNo', 'getOrderTimeline', 'orderNotesList', 'getSamples', 'receiveSampleEmb', 'embReceive', 'embAssignWorker', 'embStart', 'embPause', 'embResume', 'embFinish', 'embReturn', 'handPartsList', 'handPartStart', 'handPartPause', 'handPartResume', 'handPartFinish', 'handSplit', 'handPartAdd', 'handPartReassign', 'handPartRemove'],
   driver: ['getOrder', 'getOrderByOrderNo', 'driverList', 'driverPickup'],
-  machemb: ['getOrders', 'getOrder', 'getOrderByOrderNo', 'getOrderTimeline', 'getSamples', 'receiveSampleEmb', 'embReceive', 'embReceiveBatch', 'embBatch', 'abdBatches', 'embStart', 'embPause', 'embResume', 'embFinish', 'embReturn'],
+  machemb: ['getOrders', 'getOrder', 'getOrderByOrderNo', 'getOrderTimeline', 'orderNotesList', 'getSamples', 'receiveSampleEmb', 'embReceive', 'embReceiveBatch', 'embBatch', 'abdBatches', 'embStart', 'embPause', 'embResume', 'embFinish', 'embReturn'],
   designer: ['getSamples', 'addSample'],
   patternmaster: ['getSamples', 'assignSampleTailor', 'startSamplePattern', 'samplePmPause', 'samplePmResume', 'samplePmFinish'],
   samplemachemb: ['getSamples', 'receiveSampleEmb'],
@@ -325,7 +325,7 @@ const ROLE_PERMISSIONS = {
   // Same access as Admin, except it cannot delete orders/samples or remove
   // staff — those three stay Admin-only.
   fulfillment: [
-    'getOrders', 'handPartsList', 'getOrder', 'getOrderByOrderNo', 'getOrderTimeline', 'addOrder', 'updateOrderDetails', 'updateFabric', 'updateFabricDetails', 'setSkuFabric', 'skuLineSet', 'skuLineRemove', 'skuConfirm',
+    'getOrders', 'handPartsList', 'getOrder', 'getOrderByOrderNo', 'getOrderTimeline', 'orderNotesList', 'orderNoteAdd', 'addOrder', 'updateOrderDetails', 'updateFabric', 'updateFabricDetails', 'setSkuFabric', 'skuLineSet', 'skuLineRemove', 'skuConfirm',
     'updateMachEmb', 'updateHandEmb', 'updateMaster', 'updateTailor',
     'masterStart', 'masterPause', 'masterResume', 'masterFinish', 'masterReturn',
     'setEmbPerson', 'driverList', 'driverPickup', 'driverAssign', 'embAdminReceive', 'embBatch', 'abdBatches', 'embUndoFinish', 'fabricStockList', 'embExtraFabric', 'shopList', 'shopOrder', 'shopFulfil', 'shopComment', 'shopNote', 'shopTags', 'shopEmail', 'embReady', 'embMasterReceive', 'embAssignWorker',
@@ -1494,6 +1494,8 @@ async function routeActionInner(action, params) {
     case 'getOrder': return doGetOrder(params);
     case 'getOrderByOrderNo': return doGetOrderByOrderNo(params);
     case 'getOrderTimeline': return doGetOrderTimeline(params);
+    case 'orderNotesList': return doOrderNotesList(params);   // Release 111
+    case 'orderNoteAdd': return doOrderNoteAdd(params);       // Release 111
     case 'dousidehPing': return { success: true, sendsBack: DOUSIDEH_ENABLED };
     case 'dousidehOrderEvents': return doDousidehOrderEvents(params);
     case 'addOrder': return doAddOrder(params);
@@ -1640,8 +1642,8 @@ function parseRow(params) {
 // ORDERS — reconstructs the exact same 34-column array shape the
 // frontend's parseOrders() already expects.
 // ============================================================
-function buildOrderRowArray(rec, inQC, workMs, pausedReason) {
-  const row = new Array(45).fill('');
+function buildOrderRowArray(rec, inQC, workMs, pausedReason, noteCount) {
+  const row = new Array(46).fill('');
   if (!rec) return row;
 
   row[0] = rec.sr_no || '';
@@ -1709,6 +1711,9 @@ function buildOrderRowArray(rec, inQC, workMs, pausedReason) {
   row[42] = rec.cleanup_at || '';
   row[43] = rec.cleanup_by || '';
   row[44] = rec.cleanup_note || '';
+  // Release 111: how many notes the line has (order_events kind 'note'). '' = not computed on
+  // this call (single-order refreshes), so the browser keeps the count it already has.
+  row[45] = (noteCount == null) ? '' : String(noteCount);
   return row;
 }
 
@@ -2105,12 +2110,13 @@ async function doGetOrders() {
   // "QC" as its own stage instead of lumping it in with "With tailor".
   // Same query also totals each line's finished tailor time (see below).
   const lineInfo = await getAtelierLineInfoMap();
+  const noteCounts = await getNoteCountMap();   // Release 111: one query, not one per order
 
   const data = [new Array(41).fill(''), new Array(41).fill('')];
   for (let id = 1; id <= maxId; id++) {
     const rec = byId[id];
     const info = rec ? lineInfo.get((rec.order_no || '') + '|' + (rec.sku || '')) : null;
-    data.push(isBlankOrder_(rec) ? null : buildOrderRowArray(rec, (info && info.qc) || false, info ? info.ms : 0, (info && info.paused) || false));
+    data.push(isBlankOrder_(rec) ? null : buildOrderRowArray(rec, (info && info.qc) || false, info ? info.ms : 0, (info && info.paused) || false, noteCounts.get(id) || 0));
   }
   return { success: true, data };
 }
@@ -2307,6 +2313,92 @@ async function doDousidehOrderEvents(params) {
     events: events.map(e => ({ row: e.order_id != null ? e.order_id + 2 : null, sku: e.sku || '', at: e.at, kind: e.kind, text: e.text, actor: e.actor || '' }))
   };
 }
+
+// ============================================================
+// Release 111: ORDER NOTES — a free-text note history per order line.
+// Stored in `order_events` with kind 'note' (same table and kind the CEO's
+// add_order_note tool writes), so every note also shows in the order
+// timeline and the CEO's notes show in this list. Written directly, not via
+// logOrderEvent, so internal notes are NOT pushed to the shop's timeline.
+// The old single `orders.notes` field is returned separately as a pinned
+// entry — it is never copied into order_events.
+// ============================================================
+// === R111 NOTES START
+const ORDER_NOTE_MAX = 1000;
+
+function normaliseNoteText(text) {
+  return String(text == null ? '' : text).replace(/\r\n?/g, '\n').trim();
+}
+
+// Shape of the pinned entry built from orders.notes (null when blank).
+function pinnedOrderNote(rec) {
+  const t = String((rec && rec.notes) || '').trim();
+  return t ? { label: 'Order details note', text: t } : null;
+}
+
+// One query for the whole order list: the order_id of every note event, paged
+// 1000 at a time, counted here. Best-effort — on any error the list simply
+// shows no badges (never blocks getOrders).
+async function getNoteCountMap() {
+  const map = new Map();
+  try {
+    const pageSize = 1000;
+    let offset = 0;
+    while (true) {
+      const page = (await sbFetch('GET', `order_events?kind=eq.note&order_id=not.is.null&select=order_id&order=id.asc&limit=${pageSize}&offset=${offset}`)) || [];
+      page.forEach(e => { if (e.order_id != null) map.set(e.order_id, (map.get(e.order_id) || 0) + 1); });
+      if (page.length < pageSize) break;
+      offset += pageSize;
+    }
+  } catch (e) { console.error('order note counts failed:', e.message); }
+  return map;
+}
+
+// Notes for one line (row = orders.id + 2, like every other order action), newest first.
+async function doOrderNotesList(params) {
+  const row = parseRow(params);
+  if (!row) return { success: false, error: 'Invalid row.' };
+  const id = row - 2;
+  const recs = await sbFetch('GET', `orders?id=eq.${id}&select=id,order_no,sku,notes&limit=1`);
+  const rec = recs && recs[0];
+  if (!rec || isBlankOrder_(rec)) return { success: false, error: 'Order not found.' };
+  let events = [];
+  try {
+    events = (await sbFetch('GET', `order_events?order_id=eq.${id}&kind=eq.note&select=id,at,text,actor&order=at.desc,id.desc&limit=500`)) || [];
+  } catch (e) {
+    console.error('order_events read failed:', e.message);
+    return { success: false, error: 'Could not read the notes for this order.' };
+  }
+  const notes = events.map(e => ({ id: e.id != null ? e.id : null, at: e.at, text: String(e.text || ''), actor: e.actor || '' }));
+  return {
+    success: true, row,
+    order: { orderNo: rec.order_no || '', sku: rec.sku || '' },
+    pinned: pinnedOrderNote(rec),
+    notes,
+    count: notes.length
+  };
+}
+
+// Add one note. Author = the logged-in person's name (or their role), time = now (UTC ISO; the browser shows Kuwait time).
+async function doOrderNoteAdd(params) {
+  const row = parseRow(params);
+  if (!row) return { success: false, error: 'Invalid row.' };
+  const text = normaliseNoteText(params.text);
+  if (!text) return { success: false, error: 'Write the note first.' };
+  if (text.length > ORDER_NOTE_MAX) return { success: false, error: 'Keep the note under ' + ORDER_NOTE_MAX + ' characters.' };
+  const id = row - 2;
+  const recs = await sbFetch('GET', `orders?id=eq.${id}&select=id,order_no,sku&limit=1`);
+  const rec = recs && recs[0];
+  if (!rec || isBlankOrder_(rec)) return { success: false, error: 'Order not found.' };
+  const actor = actorOf(params) || 'staff';
+  const at = new Date().toISOString();
+  const ins = await sbFetch('POST', 'order_events',
+    { order_id: rec.id, order_no: rec.order_no, sku: rec.sku || null, kind: 'note', text, actor, at },
+    { Prefer: 'return=representation' });
+  const saved = Array.isArray(ins) ? ins[0] : ins;
+  return { success: true, row, note: { id: saved && saved.id != null ? saved.id : null, at, text, actor } };
+}
+// === R111 NOTES END
 
 function isBlankOrder_(rec) {
   return !rec || (!rec.order_no && !rec.sku);
