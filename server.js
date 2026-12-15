@@ -1997,6 +1997,16 @@ async function doIssuedReport(params) {
   try { const j = await fabRegCall('GET', { resource: 'history', action: 'uses', from, to }); uses = j.uses || []; }
   catch (e) { regError = (regError ? regError + ' · ' : '') + 'Stock taken out could not be read (' + e.message + ' – needs register update 52)'; }
   const fab = {}; ((reg && reg.fabrics) || []).forEach(f => { fab[f.id] = f; });
+  // Release 110: every QR code a part can be cut from = the main stock item + its linked alternatives (fabrics.parent_id,
+  // Release 88). Built once per report (main id -> family members) so each sheet line is a lookup, not a scan of the register.
+  const isEmb = f => /^extra embroidered fabric back from abdullah/i.test(String(f.notes || '').trim());
+  const mainIdOf = f => (f.parent_id && fab[f.parent_id] ? Number(f.parent_id) : Number(f.id));
+  const family = {}; ((reg && reg.fabrics) || []).forEach(f => { if (isEmb(f)) return; const k = mainIdOf(f); (family[k] = family[k] || []).push(f); });
+  const qrOut = f => ({ id: Number(f.id), code: f.code || '', name: ((f.name || '') + ' ' + (f.color_name || '')).trim(), stock: f.stock === undefined || f.stock === null ? null : (Number(f.stock) || 0), unit: f.unit || 'm', isMain: !f.parent_id });
+  const qrsOf = f => {
+    const list = (family[mainIdOf(f)] || []).filter(x => Number(x.id) !== Number(f.id));
+    return [f].concat(list).map(qrOut).sort((x, y) => (y.isMain - x.isMain) || (x.id - y.id));   // main first, then by QR no.
+  };
   const norm = x => String(x || '').trim().toLowerCase().replace(/\s+/g, '');
   const skuOf = {}; ((reg && reg.skus) || []).forEach(sk => { skuOf[norm(sk.sku)] = sk; });
   const PART = { fabric: 'Main', lining: 'Lining', piping: 'Piping', pleats: 'Pleats', interfacing: 'Interfacing' };
@@ -2005,7 +2015,8 @@ async function doIssuedReport(params) {
     let nFab = 0;
     const lines = (sk.materials || []).filter(m => PART[m.component]).map(m => {
       const f = m.fabric_id ? fab[m.fabric_id] : null, part = m.component === 'fabric' ? (nFab++ ? 'Secondary' : 'Main') : PART[m.component];
-      return { part, name: ((f ? f.name : m.material) + ' ' + (f ? f.color_name || '' : m.color_name || '')).trim(), code: f ? (f.code || '') : '', qr: f ? Number(f.id) : null, metres: Number(m.quantity) || 0, unit: m.unit || 'm' };
+      return { part, name: ((f ? f.name : m.material) + ' ' + (f ? f.color_name || '' : m.color_name || '')).trim(), code: f ? (f.code || '') : '', qr: f ? Number(f.id) : null, metres: Number(m.quantity) || 0, unit: m.unit || 'm',
+        qrs: f ? qrsOf(f) : [] };   // Release 110: main + alternatives (the part's own QR is always in the list)
     });
     return { status: sk.fabric_status || '', lines };
   };
