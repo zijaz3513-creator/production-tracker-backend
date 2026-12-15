@@ -821,10 +821,701 @@ app.post('/telegram/:secret', async (req, res) => {
   res.sendStatus(200);
   try {
     const u = req.body || {};
+    if (slipSeenUpdate(u.update_id)) return;                       // Release 112: Telegram re-sent an update we already handled
+    // Release 112: order-slip bot - button taps, and messages in the order-slip group. A photo captioned "SKU: x" is still a
+    // product photo for the SKU gallery (old behaviour, every chat); the slip flow only takes what it recognises.
+    if (u.callback_query) { await slipOnCallback(u.callback_query); return; }
+    if (u.message && await slipOnMessage(u.message)) return;
     const edited = !!(u.edited_channel_post || u.edited_message);
     await tgHandleMessage(u.channel_post || u.message || u.edited_channel_post || u.edited_message, edited);
   } catch (e) { console.error('telegram webhook:', e.message); }
 });
+
+// ============================================================
+// ORDER-SLIP BOT (Release 112)
+// Staff post a photo of a printed order slip in the order-slip Telegram group. The bot reads the label's QR
+// (order + SKU + tracker row), shows the SKU's fabrics from the Fabric & SKU register (code, QR no., metres, stock,
+// shelf), lets the poster edit metres / pick another roll (barcode) / skip a part, then asks which master gets the
+// order. Confirm = the metres leave the register (register update 56: reservations/issue_custom - one transaction,
+// never floors at 0, never deducts the same line twice) AND the line is given to that master in the tracker, with a
+// receipt. A barcode change here affects only this order, never the SKU sheet.
+// Set-up: the group must be switched on - env TELEGRAM_SLIP_CHAT_IDS (comma list) and/or app_config key
+// 'tg_slip_chats' (JSON array of chat ids). /slipid in any chat replies with that chat's id. Sessions live in memory and
+// in app_config ('tg_slip:<id>') so a redeploy does not lose an open slip; they expire after 60 minutes.
+// ============================================================
+const SLIP_TTL_MS = 60 * 60 * 1000;
+const SLIP_SESS = new Map();          // id -> session
+const SLIP_ASKS = new Map();          // 'chatId:userId' -> { msgId, at, slipMsgId }  ("could not read the QR - type order + SKU")
+const SLIP_HINT_AT = new Map();       // chatId -> when the "not switched on" hint was last sent
+const SLIP_SEEN = [];                 // recent update_ids
+const SLIP_CLOSED = ['done', 'cancelled', 'expired'];
+let _slipChats = { at: 0, set: null };
+let _slipLoadedCfg = false;
+let _slipQr = null;                   // { jsQR, jpeg, PNG } once loaded; false when a package is missing
+const SLIP_SEL = 'id,order_no,sku,master,master_assigned_at,master_work,tailor,is_done,cleanup_at,fabric_status,fabric_source,garment_type,size,length,machine_emb,hand_emb,mach_emb_person,hand_emb_person,fabric_name,order_type';
+const SLIP_HELP = '<b>Order slips</b>\n' +
+  '1. Post a photo of the printed order slip here (the QR must be visible).\n' +
+  '2. Check the fabrics: ✏️ metres, 🔀 barcode (another roll of the same fabric), ⏭ skip a line.\n' +
+  '3. Tap 👷 Choose master, pick the master, then ✅ Confirm.\n' +
+  'The metres leave the Fabric register and the order goes to that master in the tracker - you get a receipt.\n\n' +
+  'No QR on the slip? Type <code>/slip ORDER SKU</code>, e.g. <code>/slip 17797 1312</code>.\n' +
+  'Only the person who posted the slip can edit or confirm it. A slip expires after 60 minutes.';
+
+// ---- Telegram API (fetch; the token never appears in errors or logs) ----
+async function tgApi(method, payload) {
+  const r = await fetch(`https://api.telegram.org/bot${TG_TOKEN}/${method}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload || {}) });
+  const j = await r.json().catch(() => null);
+  if (!j || !j.ok) throw new Error('Telegram ' + method + ': ' + ((j && j.description) || ('HTTP ' + r.status)));
+  return j.result;
+}
+const tgEsc = s => String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+const tgPlain = html => String(html || '').replace(/<[^>]+>/g, '').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
+function tgSend(chatId, html, extra) { return tgApi('sendMessage', Object.assign({ chat_id: chatId, text: html, parse_mode: 'HTML', disable_web_page_preview: true }, extra || {})); }
+async function tgEdit(chatId, messageId, html, keyboard) {
+  try { return await tgApi('editMessageText', { chat_id: chatId, message_id: messageId, text: html, parse_mode: 'HTML', disable_web_page_preview: true, reply_markup: { inline_keyboard: keyboard || [] } }); }
+  catch (e) { if (/not modified/i.test(e.message)) return null; throw e; }
+}
+async function tgAnswer(cbId, text, alert) { try { await tgApi('answerCallbackQuery', Object.assign({ callback_query_id: cbId }, text ? { text: String(text).slice(0, 190), show_alert: !!alert } : {})); } catch (e) {} }
+async function tgDelete(chatId, messageId) { if (!messageId) return; try { await tgApi('deleteMessage', { chat_id: chatId, message_id: messageId }); } catch (e) {} }
+function slipSeenUpdate(id) { if (id == null) return false; if (SLIP_SEEN.indexOf(id) !== -1) return true; SLIP_SEEN.push(id); if (SLIP_SEEN.length > 500) SLIP_SEEN.shift(); return false; }
+
+// ---- parsing (pure) ----
+// What the label's QR says: SCRIPT_URL?scan=1&order=17797&sku=1312&row=9521 (row = tracker orders.id + 2, from the
+// tracker's bulkPrintOrders / openPrintWindow). Older or hand-written slips: "17797 1312", "Order 17797 SKU 1312",
+// "17797-1312". Sample labels (?kind=sample) are not order slips.
+function slipParseQr(text) {
+  const t = String(text || '').trim();
+  if (!t) return null;
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(t) || /[?&](order|scan|kind)=/i.test(t)) {
+    let q = null;
+    try { q = new URL(t).searchParams; } catch (e) { try { q = new URLSearchParams(t.slice(t.indexOf('?') + 1)); } catch (e2) { q = null; } }
+    if (!q) return null;
+    if ((q.get('kind') || '').toLowerCase() === 'sample') return { sample: true, code: q.get('code') || '' };
+    const orderNo = String(q.get('order') || '').trim().replace(/^#/, ''), sku = String(q.get('sku') || '').trim().toUpperCase(), row = parseInt(q.get('row'), 10);
+    if (!/^[a-z0-9][a-z0-9._\/-]{0,30}$/i.test(orderNo)) return null;
+    return { orderNo, sku, row: row >= 2 ? row : null, via: 'url' };
+  }
+  const p = slipParseText(t);
+  return p ? Object.assign(p, { via: 'text' }) : null;
+}
+// A typed / captioned slip request: "17797 1312", "#17797 1312-M-55", "order 17797 sku 1312", "17797/1312", "17797-1312",
+// "17797" (order only - the bot then asks which line). Anything else (chat, long text) -> null.
+function slipParseText(text) {
+  let t = String(text || '').trim().toLowerCase();
+  if (!t || t.length > 80) return null;
+  if (t.charAt(0) === '/') { if (!/^\/slip(@\w+)?(\s|$)/.test(t)) return null; t = t.replace(/^\/slip(@\w+)?/, ''); }
+  t = t.replace(/\b(order|slip|sku|no\.?|number)\b/g, ' ').replace(/[#:,;]+/g, ' ').trim();
+  let tok = t.split(/[\s\/]+/).filter(Boolean);
+  if (tok.length === 1 && /^\d{3,8}-[a-z0-9]/.test(tok[0])) { const i = tok[0].indexOf('-'); tok = [tok[0].slice(0, i), tok[0].slice(i + 1)]; }
+  if (!tok.length || tok.length > 2) return null;
+  if (!/^\d{3,8}$/.test(tok[0])) return null;
+  if (tok.length === 2 && !/^[a-z0-9][a-z0-9._-]{0,29}$/.test(tok[1])) return null;
+  return { orderNo: tok[0], sku: tok.length === 2 ? tok[1].toUpperCase() : '', row: null };
+}
+// callback_data: slip:<sessionId>:<action>[:<arg>] (Telegram allows 64 bytes). Amounts / codes are never carried in it -
+// the handler re-reads the session.
+function slipCb(sid, action, arg) {
+  const d = 'slip:' + sid + ':' + action + (arg === undefined || arg === null || arg === '' ? '' : ':' + arg);
+  if (Buffer.byteLength(d, 'utf8') > 64) throw new Error('callback data too long: ' + d);
+  return d;
+}
+function slipParseCb(data) {
+  const m = /^slip:([a-z0-9]{4,16}):([a-zA-Z]{1,4})(?::([\w:.-]{0,40}))?$/.exec(String(data || ''));
+  return m ? { sid: m[1], action: m[2], arg: m[3] === undefined ? '' : m[3] } : null;
+}
+const slipNow = () => Date.now();
+const slipNorm = x => String(x || '').trim().toLowerCase().replace(/\s+/g, '').replace(/^#/, '');
+function slipBase(sku) { const raw = slipNorm(sku); const p0 = raw.split(/[-_\/]+/)[0]; return /^\d+[a-z]?$/.test(p0) ? p0 : raw; }   // 981-M-55 -> 981 (like doSetSkuFabric)
+const slipSkuMatch = (a, b) => !!a && !!b && (slipNorm(a) === slipNorm(b) || slipBase(a) === slipBase(b));
+const slipQty = n => String(Math.round((Number(n) || 0) * 1000) / 1000);
+const slipKw = ms => new Date(ms || Date.now()).toLocaleString('en-GB', { timeZone: 'Asia/Kuwait', day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' });
+const slipFab = l => [l.code ? '<code>' + tgEsc(l.code) + '</code>' : '', l.fabricId ? 'QR ' + l.fabricId : ''].filter(Boolean).join(' · ');
+const slipName = l => [l.name, l.colour].filter(Boolean).join(' ');
+const slipDeductible = l => !!l.linked && !l.skipped && l.qty > 0;
+const slipExpired = s => !s || slipNow() > Number(s.expiresAt || 0);
+const slipOpen = s => !!s && SLIP_CLOSED.indexOf(s.status) === -1 && !slipExpired(s);
+const slipUserName = f => ([f.first_name, f.last_name].filter(Boolean).join(' ') || f.username || ('user ' + f.id)).toString().slice(0, 60);
+// Who may tap / reply: only the poster, only while the slip is open. '' = fine, otherwise the alert text.
+function slipCanTouch(s, userId) {
+  if (!s) return 'This slip is finished or expired. Post the slip again.';
+  if (SLIP_CLOSED.indexOf(s.status) !== -1) return 'This slip is already ' + s.status + '.';
+  if (slipExpired(s)) return 'This slip expired (60 minutes). Post it again.';
+  if (String(s.userId) !== String(userId)) return 'Only ' + s.userName + ' (who posted the slip) can do this.';
+  return '';
+}
+// Pure session-line transitions: metres ('qty', text), skip toggle ('skip'), another roll ('fab', item), back to the
+// sheet's roll ('orig'). Return { ok } or { error }.
+function slipApplyEdit(s, kind, n, value) {
+  const l = (s.lines || []).find(x => x.n === Number(n));
+  if (!l) return { error: 'That line is not on this slip.' };
+  if (!l.linked) return { error: 'That part has no barcode in the register - it is not deducted.' };
+  const mark = () => { l.changed = l.qty !== l.origQty || (!!l.orig && l.orig.fabricId !== l.fabricId); };
+  if (kind === 'qty') {
+    const m = /^(\d+(?:[.,]\d+)?)\s*(m|mtr|mtrs|metres?|meters?|pcs?|pieces?)?\.?$/i.exec(String(value || '').trim());
+    if (!m) return { error: 'Type a number, e.g. 2.5 (0 = skip this line).' };
+    const q = Math.round(parseFloat(m[1].replace(',', '.')) * 1000) / 1000;
+    if (!(q >= 0)) return { error: 'Type a number, e.g. 2.5' };
+    if (q > 1000) return { error: 'That is more than 1000 - please check the metres.' };
+    if (q === 0) { l.skipped = true; return { ok: true, skipped: true }; }
+    l.qty = q; l.skipped = false; mark();
+    return { ok: true, qty: q };
+  }
+  if (kind === 'skip') { l.skipped = !l.skipped; return { ok: true, skipped: l.skipped }; }
+  if (kind === 'fab') {
+    const f = value;
+    if (!f || !f.fabricId) return { error: 'No stock item.' };
+    const dup = s.lines.find(x => x !== l && x.linked && !x.skipped && Number(x.fabricId) === Number(f.fabricId));
+    Object.assign(l, { fabricId: Number(f.fabricId), code: f.code || '', name: f.name || '', colour: f.colour || '', stock: f.stock == null ? null : Number(f.stock), shelf: f.shelf || '', unit: f.unit || l.unit });
+    mark();
+    return { ok: true, warn: dup ? 'Line ' + dup.n + ' uses the same stock item - both will be taken from it.' : '' };
+  }
+  if (kind === 'orig') { if (!l.orig) return { error: 'No original roll.' }; Object.assign(l, l.orig); mark(); return { ok: true }; }
+  return { error: 'Unknown edit.' };
+}
+
+// ---- message texts + keyboards (pure) ----
+function slipHeader(s) {
+  const L = s.line || {};
+  const bits = [L.garment, L.size ? 'size ' + L.size : '', L.length ? 'length ' + L.length : ''].filter(Boolean).join(' · ');
+  let t = '🧾 <b>Order ' + tgEsc(s.orderNo) + ' · SKU ' + tgEsc(s.sku) + '</b>' + (s.sheet && s.sheet.name ? ' ' + tgEsc(s.sheet.name) : '') + '\n';
+  if (bits) t += tgEsc(bits) + '\n';
+  t += 'Stage: ' + tgEsc(L.stage || '?');
+  if (L.master) t += ' — ⚠️ already with Master <b>' + tgEsc(L.master) + '</b>; confirming will reassign';
+  return t + '\n';
+}
+function slipPromptText(s) {
+  let t = slipHeader(s);
+  const sh = s.sheet || {};
+  if (sh.regError) t += '⚠️ ' + tgEsc(sh.regError) + '\n';
+  else if (!sh.found) t += '⚠️ SKU ' + tgEsc(s.sku) + ' has no sheet in the Fabric & SKU register - nothing can be deducted. You can still give it to a master.\n';
+  else if (sh.status !== 'approved') t += '⚠️ FUSS: this SKU is <b>' + tgEsc(sh.status || 'not checked') + '</b>, not approved - check the fabrics below.\n';
+  if (sh.missing && sh.missing.length) t += '⚠️ No barcode yet in FUSS for: ' + tgEsc(sh.missing.join(', ')) + '.\n';
+  if (s.prior && s.prior.length) t += '⚠️ <b>Metres were already taken out for this order + SKU:</b> ' + s.prior.map(u => slipQty(u.qty) + ' ' + tgEsc(u.unit || 'm') + ' ' + tgEsc(u.name || '') + (u.code ? ' (' + tgEsc(u.code) + ')' : '') + ' on ' + tgEsc(String(u.at || '').slice(0, 10))).join('; ') + '. Check before you confirm.\n';
+  if (s.notice) t += '\n' + s.notice + '\n';
+  t += '\n<b>Fabrics</b>\n';
+  if (!s.lines.length) t += '(none)\n';
+  s.lines.forEach(l => {
+    if (!l.linked) { t += l.n + '. ' + tgEsc(l.part) + ' — ' + tgEsc(slipName(l) || '?') + ' — ' + slipQty(l.qty) + ' ' + tgEsc(l.unit) + ' — <i>no barcode, not deducted</i>\n'; return; }
+    const low = l.stock != null && Number(l.stock) < l.qty;
+    t += l.n + '. ' + (l.skipped ? '⏭ <s>' : '') + tgEsc(l.part) + ' — ' + slipFab(l) + ' — ' + tgEsc(slipName(l)) + ' — <b>' + slipQty(l.qty) + ' ' + tgEsc(l.unit) + '</b>' + (l.skipped ? '</s> skipped' : '');
+    t += ' (stock ' + (l.stock == null ? '?' : slipQty(l.stock)) + (l.shelf ? ', shelf ' + tgEsc(l.shelf) : '') + ')' + (low && !l.skipped ? ' ⚠️ not enough' : '') + (l.changed ? ' ✏️' : '') + '\n';
+  });
+  const n = s.lines.filter(slipDeductible).length;
+  t += '\n' + n + ' line' + (n === 1 ? '' : 's') + ' will be deducted. Posted by ' + tgEsc(s.userName) + ' · expires ' + slipKw(s.expiresAt);
+  return t;
+}
+function slipPromptKeyboard(s) {
+  const rows = [];
+  s.lines.filter(l => l.linked).forEach(l => rows.push([
+    { text: '✏️ metres #' + l.n, callback_data: slipCb(s.id, 'm', l.n) },
+    { text: '🔀 barcode #' + l.n, callback_data: slipCb(s.id, 'b', l.n) },
+    { text: (l.skipped ? '↩️ restore' : '⏭ skip') + ' #' + l.n, callback_data: slipCb(s.id, 'k', l.n) }]));
+  rows.push([{ text: '👷 Choose master / Proceed', callback_data: slipCb(s.id, 'p') }]);
+  rows.push([{ text: '❌ Cancel', callback_data: slipCb(s.id, 'c') }]);
+  return rows;
+}
+function slipBarcodeText(s, l) {
+  return slipHeader(s) + '\n🔀 <b>Barcode for line ' + l.n + ' (' + tgEsc(l.part) + ')</b>\nNow: ' + slipFab(l) + ' ' + tgEsc(slipName(l)) + ' (stock ' + (l.stock == null ? '?' : slipQty(l.stock)) + ')\n' +
+    'Choose another roll of the same fabric, or type a code / QR no. This changes only this order, not the SKU sheet.';
+}
+function slipBarcodeKeyboard(s, l) {
+  const rows = [];
+  (l.alts || []).forEach(a => { if (Number(a.id) === Number(l.fabricId)) return; rows.push([{ text: ((a.code || 'QR ' + a.id) + ' · ' + [a.name, a.colour].filter(Boolean).join(' ') + ' · ' + slipQty(a.stock) + (a.unit || 'm')).slice(0, 60), callback_data: slipCb(s.id, 'ba', l.n + ':' + a.id) }]); });
+  rows.push([{ text: '⌨️ Type a code / QR no.', callback_data: slipCb(s.id, 'bt', l.n) }]);
+  if (l.orig && Number(l.orig.fabricId) !== Number(l.fabricId)) rows.push([{ text: ('↩️ Back to the sheet roll (' + (l.orig.code || 'QR ' + l.orig.fabricId) + ')').slice(0, 60), callback_data: slipCb(s.id, 'bo', l.n) }]);
+  rows.push([{ text: '⬅️ Back', callback_data: slipCb(s.id, 'bx') }]);
+  return rows;
+}
+function slipMasterText(s) {
+  const n = s.lines.filter(slipDeductible).length;
+  return slipHeader(s) + (s.notice ? '\n' + s.notice + '\n' : '') + '\n👷 <b>Which master gets this order?</b>\n' + n + ' fabric line' + (n === 1 ? '' : 's') + ' will be deducted when you confirm.';
+}
+function slipMasterKeyboard(s) {
+  const rows = [], cur = (s.line && s.line.master) || '', list = s.masters || [];
+  for (let i = 0; i < list.length; i += 2) rows.push(list.slice(i, i + 2).map((m, j) => ({ text: ('👷 ' + m + (m === cur ? ' (current)' : '')).slice(0, 60), callback_data: slipCb(s.id, 'mc', i + j) })));
+  rows.push([{ text: '⬅️ Back', callback_data: slipCb(s.id, 'bk') }, { text: '❌ Cancel', callback_data: slipCb(s.id, 'c') }]);
+  return rows;
+}
+function slipSummaryText(s) {
+  const cur = (s.line && s.line.master) || '';
+  let t = slipHeader(s) + (s.notice ? '\n' + s.notice + '\n' : '') + '\n<b>Please check, then Confirm</b>\n👷 Master: <b>' + tgEsc(s.master) + '</b>' + (cur && cur !== s.master ? ' (replaces ' + tgEsc(cur) + ')' : cur === s.master ? ' (already assigned - will be assigned again now)' : '') + '\n\n<b>Deduct from the Fabric register</b>\n';
+  const ded = s.lines.filter(slipDeductible);
+  if (!ded.length) t += s.regDone ? '(already done)\n' : '(nothing - no line with a barcode)\n';
+  ded.forEach(l => { const after = l.stock == null ? null : Math.round((Number(l.stock) - l.qty) * 1000) / 1000; t += '• ' + slipFab(l) + ' ' + tgEsc(slipName(l)) + ' — <b>' + slipQty(l.qty) + ' ' + tgEsc(l.unit) + '</b> (' + (l.stock == null ? '?' : slipQty(l.stock)) + ' → ' + (after == null ? '?' : slipQty(after)) + ')' + (after != null && after < 0 ? ' ⚠️ not enough stock' : '') + '\n'; });
+  const sk = s.lines.filter(l => l.linked && l.skipped), un = s.lines.filter(l => !l.linked);
+  if (sk.length) t += 'Skipped: ' + sk.map(l => '#' + l.n + ' ' + tgEsc(l.part)).join(', ') + '\n';
+  if (un.length) t += 'Not deducted (no barcode): ' + un.map(l => tgEsc(l.part) + ' ' + slipQty(l.qty) + ' ' + tgEsc(l.unit)).join(', ') + '\n';
+  if (s.prior && s.prior.length) t += '⚠️ Metres were already taken out for this order + SKU before - make sure this is not a double deduction.\n';
+  return t;
+}
+function slipSummaryKeyboard(s) {
+  return [[{ text: '✅ Confirm — deduct + assign', callback_data: slipCb(s.id, 'cf') }], [{ text: '⬅️ Back', callback_data: slipCb(s.id, 'bk') }, { text: '❌ Cancel', callback_data: slipCb(s.id, 'c') }]];
+}
+function slipReceiptText(s, r) {
+  const cur = (s.line && s.line.master) || '';
+  let t = '✅ <b>Order ' + tgEsc(s.orderNo) + ' · SKU ' + tgEsc(s.sku) + (s.sheet && s.sheet.name ? ' ' + tgEsc(s.sheet.name) : '') + ' — issued to Master ' + tgEsc(s.master) + '</b>\n\n<b>Taken out of the Fabric register</b>\n';
+  const iss = (r && r.issued) || [];
+  if (!iss.length) t += (r && r.alreadyIssued) ? '(already taken out earlier - nothing deducted again)\n' : '(nothing - no line with a barcode)\n';
+  iss.forEach(l => { t += '• ' + (l.code ? '<code>' + tgEsc(l.code) + '</code> · ' : '') + 'QR ' + (l.qr || l.fabricId) + ' ' + tgEsc([l.name, l.colour].filter(Boolean).join(' ')) + ' — <b>' + slipQty(l.qty) + ' ' + tgEsc(l.unit || 'm') + '</b> (' + slipQty(l.stockBefore) + ' → ' + slipQty(l.stockAfter) + ')\n'; });
+  const sk = s.lines.filter(l => l.linked && l.skipped), un = s.lines.filter(l => !l.linked);
+  if (sk.length) t += 'Skipped: ' + sk.map(l => '#' + l.n + ' ' + tgEsc(l.part)).join(', ') + '\n';
+  if (un.length) t += 'Not deducted (no barcode): ' + un.map(l => tgEsc(l.part)).join(', ') + '\n';
+  t += '\n<b>Tracker</b>: line given to Master ' + tgEsc(s.master) + (cur && cur !== s.master ? ' (was ' + tgEsc(cur) + ')' : '') + ', fabric Available.\n';
+  t += 'By ' + tgEsc(s.userName) + ' · ' + slipKw(s.doneAt || slipNow()) + ' (Kuwait)';
+  return t;
+}
+
+// ---- sessions (memory + app_config) ----
+async function slipSave(s) { s.updatedAt = slipNow(); SLIP_SESS.set(s.id, s); try { await cfgSet('tg_slip:' + s.id, s); } catch (e) { console.error('slip save:', e.message); } }
+async function slipLoad(id) {
+  if (SLIP_SESS.has(id)) return SLIP_SESS.get(id);
+  try { const s = await cfgGet('tg_slip:' + id); if (s && s.id === id) { SLIP_SESS.set(id, s); return s; } } catch (e) {}
+  return null;
+}
+async function slipDrop(s) { if (!s) return; s.updatedAt = slipNow(); SLIP_SESS.set(s.id, s); try { await cfgDel('tg_slip:' + s.id); } catch (e) {} }
+// open slips of one poster in one chat (after a restart the app_config copies are read once)
+async function slipSessionsFor(chatId, userId) {
+  if (!_slipLoadedCfg) {
+    _slipLoadedCfg = true;
+    try {
+      const rows = (await sbFetch('GET', `app_config?key=like.${encodeURIComponent('tg_slip:')}*&select=key,value&limit=200`)) || [];
+      rows.forEach(r => { try { const s = JSON.parse(r.value); if (s && s.id && !SLIP_SESS.has(s.id)) SLIP_SESS.set(s.id, s); } catch (e) {} });
+    } catch (e) { _slipLoadedCfg = false; }
+  }
+  return [...SLIP_SESS.values()].filter(s => String(s.chatId) === String(chatId) && String(s.userId) === String(userId) && slipOpen(s)).sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+}
+async function slipChatAllowed(chatId) {
+  if (!_slipChats.set || slipNow() - _slipChats.at > 60000) {
+    const set = new Set(String(process.env.TELEGRAM_SLIP_CHAT_IDS || '').split(',').map(x => x.trim()).filter(Boolean));
+    try { const c = await cfgGet('tg_slip_chats'); (Array.isArray(c) ? c : []).forEach(x => set.add(String(x).trim())); } catch (e) {}
+    _slipChats = { at: slipNow(), set };
+  }
+  return _slipChats.set.has(String(chatId));
+}
+async function slipExpire(s) {
+  if (!s || SLIP_CLOSED.indexOf(s.status) !== -1 || s.status === 'executing') return;
+  s.status = 'expired';
+  const extra = s.regDone ? '\n⚠️ The metres WERE taken out of the Fabric register, but the tracker assignment was not done - give the line to the master in the tracker.' : ' Nothing was deducted or assigned.';
+  if (s.messageId) { try { await tgEdit(s.chatId, s.messageId, slipHeader(s) + '\n⏰ This slip expired after 60 minutes without Confirm.' + extra + ' Post the slip again.', []); } catch (e) {} }
+  await slipDrop(s);
+}
+const _slipSweep = setInterval(() => {
+  for (const s of SLIP_SESS.values()) {
+    if (slipExpired(s) && SLIP_CLOSED.indexOf(s.status) === -1 && s.status !== 'executing') slipExpire(s).catch(() => {});
+    else if (SLIP_CLOSED.indexOf(s.status) !== -1 && slipNow() - (s.updatedAt || 0) > 2 * SLIP_TTL_MS) SLIP_SESS.delete(s.id);
+  }
+  for (const [k, a] of SLIP_ASKS) if (slipNow() - a.at > 30 * 60 * 1000) SLIP_ASKS.delete(k);
+}, 5 * 60 * 1000);
+if (_slipSweep.unref) _slipSweep.unref();
+
+// ---- QR reading (pure JS: jsqr + jpeg-js / pngjs) ----
+function slipQrLib() {
+  if (_slipQr !== null) return _slipQr;
+  try { _slipQr = { jsQR: require('jsqr'), jpeg: require('jpeg-js'), PNG: require('pngjs').PNG }; }
+  catch (e) { _slipQr = false; console.error('Order-slip bot: QR packages missing (npm install jsqr jpeg-js pngjs): ' + e.message); }
+  return _slipQr;
+}
+// nearest-neighbour shrink so a 12 MP photo does not cost seconds in jsQR
+function slipShrink(img, maxSide) {
+  const f = Math.max(img.width, img.height) / maxSide;
+  if (f <= 1) return img;
+  const w = Math.max(1, Math.round(img.width / f)), h = Math.max(1, Math.round(img.height / f)), out = new Uint8ClampedArray(w * h * 4), src = img.data;
+  for (let y = 0; y < h; y++) {
+    const sy = Math.min(img.height - 1, Math.floor(y * f));
+    for (let x = 0; x < w; x++) { const si = (sy * img.width + Math.min(img.width - 1, Math.floor(x * f))) * 4, di = (y * w + x) * 4; out[di] = src[si]; out[di + 1] = src[si + 1]; out[di + 2] = src[si + 2]; out[di + 3] = 255; }
+  }
+  return { width: w, height: h, data: out };
+}
+// The QR text in a JPEG / PNG buffer, or null. Tried at <=1600px, then half, then half again (big modules read better small).
+function slipDecodeImage(buf, mime) {
+  const lib = slipQrLib();
+  if (!lib || !buf || !buf.length) return null;
+  const isPng = /png/i.test(mime || '') || (buf.length > 4 && buf[0] === 0x89 && buf[1] === 0x50);
+  let img;
+  try { img = isPng ? lib.PNG.sync.read(buf) : lib.jpeg.decode(buf, { useTArray: true, formatAsRGBA: true, maxMemoryUsageInMB: 512, maxResolutionInMP: 50 }); }
+  catch (e) { return null; }
+  if (!img || !img.width || !img.height || !img.data) return null;
+  let cur = slipShrink(img, 1600);
+  for (let i = 0; i < 3; i++) {
+    const r = lib.jsQR(cur.data instanceof Uint8ClampedArray ? cur.data : new Uint8ClampedArray(cur.data.buffer, cur.data.byteOffset, cur.data.byteLength), cur.width, cur.height, { inversionAttempts: 'attemptBoth' });
+    if (r && r.data) return r.data;
+    if (Math.max(cur.width, cur.height) < 500) break;
+    cur = slipShrink(cur, Math.round(Math.max(cur.width, cur.height) / 2));
+  }
+  return null;
+}
+async function slipFetchFile(fileId) {
+  const f = await tgApi('getFile', { file_id: fileId });
+  if (!f || !f.file_path) return null;
+  if (f.file_size && f.file_size > 12 * 1024 * 1024) return null;
+  const r = await fetch(`https://api.telegram.org/file/bot${TG_TOKEN}/${f.file_path}`);
+  if (!r.ok) return null;
+  return { buf: Buffer.from(await r.arrayBuffer()), path: f.file_path };
+}
+// The QR text of a photo / image-document message (largest photo size first, then the next one), or null.
+async function slipReadQr(msg) {
+  const cands = [];
+  if (msg.photo && msg.photo.length) msg.photo.slice().sort((a, b) => (b.width || 0) - (a.width || 0)).slice(0, 2).forEach(p => cands.push({ id: p.file_id, mime: 'image/jpeg' }));
+  else if (msg.document && /^image\/(jpeg|jpg|png)$/i.test(msg.document.mime_type || '')) cands.push({ id: msg.document.file_id, mime: msg.document.mime_type });
+  for (const c of cands) {
+    try { const f = await slipFetchFile(c.id); if (!f) continue; const t = slipDecodeImage(f.buf, /\.png$/i.test(f.path) ? 'image/png' : c.mime); if (t) return t; }
+    catch (e) { console.error('slip qr:', e.message); }
+  }
+  return null;
+}
+
+// ---- tracker line + register sheet ----
+function slipLineState(rec) {
+  if (!rec) return { error: 'That order line is no longer in the tracker.' };
+  if (rec.cleanup_at) return { error: 'Order ' + tgEsc(rec.order_no) + ' · SKU ' + tgEsc(rec.sku) + ' was removed from the tracker (data cleanup) - nothing to issue.' };
+  if (rec.is_done) return { error: 'Order ' + tgEsc(rec.order_no) + ' · SKU ' + tgEsc(rec.sku) + ' is already <b>Done</b> - nothing to issue.' };
+  return { rec };
+}
+// The tracker line a slip points at: row (orders.id + 2) is exact; order no. + SKU is the fallback.
+// Returns { rec } | { choose: [recs] } | { error }
+async function slipResolveLine(p) {
+  const on = String(p.orderNo || '').replace(/^#/, '').trim();
+  if (p.row) {
+    const rec = ((await sbFetch('GET', `orders?id=eq.${p.row - 2}&select=${SLIP_SEL}&limit=1`)) || [])[0];
+    if (rec && slipNorm(rec.order_no) === slipNorm(on) && (!p.sku || slipSkuMatch(rec.sku, p.sku))) return slipLineState(rec);
+  }
+  let rows = (await sbFetch('GET', `orders?order_no=eq.${encodeURIComponent(on)}&select=${SLIP_SEL}&limit=100`)) || [];
+  if (!rows.length) rows = (await sbFetch('GET', `orders?order_no=eq.${encodeURIComponent('#' + on)}&select=${SLIP_SEL}&limit=100`)) || [];
+  rows = rows.filter(r => !isBlankOrder_(r));
+  if (!rows.length) return { error: 'Order <b>' + tgEsc(on) + '</b> is not in the Production Tracker.' };
+  const same = p.sku ? rows.filter(r => slipSkuMatch(r.sku, p.sku)) : rows;
+  if (!same.length) return { error: 'Order <b>' + tgEsc(on) + '</b> has no line with SKU <b>' + tgEsc(p.sku) + '</b>. Its lines: ' + rows.map(r => tgEsc(r.sku || '?')).join(', ') + '.' };
+  const live = same.filter(r => !r.is_done && !r.cleanup_at);
+  if (!live.length) return slipLineState(same[0]);
+  if (live.length === 1) return slipLineState(live[0]);
+  return { choose: live };
+}
+async function slipBuildSheet(rec) {
+  const f = await doSkuFabrics({ sku: rec.sku });
+  const out = { found: !!(f.success && f.found), name: f.name || '', status: f.status || '', missing: f.missing || [], regError: f.success ? '' : (f.error || 'Could not read the Fabric & SKU register.'), lines: [] };
+  (f.lines || []).forEach((l, i) => {
+    const linked = !!l.linked;
+    out.lines.push({ n: i + 1, part: l.part, component: l.component, linked, fabricId: linked ? Number(l.id) : null, code: l.code || '', name: l.name || '', colour: l.color || '', type: l.type || '',
+      qty: Number(l.qty) || 0, origQty: Number(l.qty) || 0, unit: l.unit || 'm', stock: l.stock == null ? null : Number(l.stock), shelf: l.shelf || '', skipped: false, changed: false,
+      orig: linked ? { fabricId: Number(l.id), code: l.code || '', name: l.name || '', colour: l.color || '', stock: l.stock == null ? null : Number(l.stock), shelf: l.shelf || '', unit: l.unit || 'm' } : null,
+      alts: (l.alts || []).slice(0, 8).map(a => ({ id: Number(a.id), code: a.code || '', name: a.name || '', colour: a.color || '', stock: Number(a.stock) || 0, unit: a.unit || 'm', main: !!a.main })) });
+  });
+  return out;
+}
+// stock already taken out of the register for this order (+ same SKU) - a soft warning; the hard guard is issue_custom
+async function slipPriorUses(orderNo, sku) {
+  const out = [];
+  try {
+    const j = await fabRegCall('GET', { resource: 'history', action: 'order_uses', orders: String(orderNo).replace(/^#/, '') });
+    (j.uses || []).forEach(u => { if (!u.sku || slipSkuMatch(u.sku, sku)) out.push({ at: u.at, qty: u.qty, unit: u.unit, code: u.code, name: u.name }); });
+  } catch (e) {}
+  return out.slice(-6);
+}
+// A register stock item by code (exact, case-insensitive) or QR no. ("431", "QR 431", "#431").
+async function slipFindStock(text) {
+  const raw = String(text || '').trim();
+  if (!raw) return { error: 'Type the code or QR no.' };
+  const inv = await doGetFabricInventory();
+  const fabs = (_fabRegRaw && _fabRegRaw.fabrics) || [];
+  if (!fabs.length) return { error: 'Could not read the Fabric & SKU register' + (inv.error ? ': ' + inv.error : '.') };
+  const code = raw.toLowerCase();
+  let hits = fabs.filter(f => String(f.code || '').trim().toLowerCase() === code);
+  if (!hits.length) { const m = /^(?:qr\s*)?#?\s*(\d+)$/i.exec(raw); if (m) hits = fabs.filter(f => Number(f.id) === Number(m[1])); }
+  if (!hits.length) return { error: 'No stock item with code or QR no. "' + raw + '" in the register.' };
+  if (hits.length > 1) return { error: 'Code "' + raw + '" is on ' + hits.length + ' stock items - type the QR no. instead (' + hits.map(f => 'QR ' + f.id).join(', ') + ').' };
+  const f = hits[0];
+  return { fab: { fabricId: Number(f.id), code: f.code || '', name: f.name || '', colour: f.color_name || '', stock: Number(f.stock) || 0, shelf: f.storage_location || '', unit: f.unit || 'm' } };
+}
+function slipRefreshStock(s) {   // newest stock numbers from the register's cached list (the register itself decides at Confirm)
+  const fabs = (_fabRegRaw && _fabRegRaw.fabrics) || [];
+  if (!fabs.length) return;
+  const by = {}; fabs.forEach(f => { by[Number(f.id)] = f; });
+  s.lines.forEach(l => { const f = l.linked && by[Number(l.fabricId)]; if (f) { l.stock = Number(f.stock) || 0; l.shelf = f.storage_location || l.shelf; } });
+}
+
+// ---- the flow ----
+function slipNewSession(msg, slipMsgId) {
+  const from = msg.from || {};
+  return { id: crypto.randomBytes(4).toString('hex'), chatId: msg.chat.id, userId: from.id, userName: slipUserName(from), slipMsgId: slipMsgId || msg.message_id, messageId: null,
+    orderNo: '', sku: '', row: null, orderId: null, line: {}, sheet: null, lines: [], prior: [], master: '', masters: [], status: 'new', pending: null, notice: '',
+    regDone: false, regResult: null, createdAt: slipNow(), expiresAt: slipNow() + SLIP_TTL_MS, updatedAt: slipNow() };
+}
+async function slipFill(s, rec) {
+  Object.assign(s, { orderNo: rec.order_no, sku: rec.sku, row: rec.id + 2, orderId: rec.id, status: 'editing', pending: null, notice: '', view: '',
+    line: { garment: rec.garment_type || '', size: rec.size || '', length: rec.length || '', stage: ceoStage(rec, null), master: rec.master || '', fabricStatus: rec.fabric_status || '', fabricSource: rec.fabric_source || '', orderType: rec.order_type || '' } });
+  const [sheet, prior] = await Promise.all([slipBuildSheet(rec), slipPriorUses(rec.order_no, rec.sku)]);
+  s.sheet = { found: sheet.found, name: sheet.name, status: sheet.status, missing: sheet.missing, regError: sheet.regError };
+  s.lines = sheet.lines; s.prior = prior;
+}
+async function slipShow(s, html, keyboard) {
+  if (s.messageId) { try { await tgEdit(s.chatId, s.messageId, html, keyboard); return; } catch (e) { console.error('slip edit:', e.message); } }
+  const m = await tgSend(s.chatId, html, { reply_markup: { inline_keyboard: keyboard || [] }, reply_to_message_id: s.slipMsgId, allow_sending_without_reply: true });
+  s.messageId = m.message_id;
+}
+const slipShowPrompt = s => { s.view = ''; return slipShow(s, slipPromptText(s), slipPromptKeyboard(s)); };
+async function slipBegin(msg, p, slipMsgId) {
+  const chatId = msg.chat.id;
+  const r = await slipResolveLine(p);
+  if (r.error) { await tgSend(chatId, '❌ ' + r.error, { reply_to_message_id: slipMsgId || msg.message_id, allow_sending_without_reply: true }); return null; }
+  const s = slipNewSession(msg, slipMsgId);
+  if (r.choose) {
+    s.status = 'choosing_line'; s.orderNo = String(p.orderNo).replace(/^#/, ''); s.sku = p.sku || '';
+    s.choices = r.choose.map(x => ({ id: x.id, sku: x.sku, text: (x.sku + ' · ' + [x.garment_type, x.size, x.length].filter(Boolean).join(' ') + ' · ' + ceoStage(x, null) + (x.master ? ' (' + x.master + ')' : '')).slice(0, 60) }));
+    const kb = s.choices.map(c => [{ text: c.text, callback_data: slipCb(s.id, 'L', c.id) }]);
+    kb.push([{ text: '❌ Cancel', callback_data: slipCb(s.id, 'c') }]);
+    await slipShow(s, 'Order <b>' + tgEsc(s.orderNo) + '</b> has ' + r.choose.length + ' open lines' + (s.sku ? ' with SKU ' + tgEsc(s.sku) : '') + ' - which one is this slip?', kb);
+    await slipSave(s);
+    return s;
+  }
+  await slipFill(s, r.rec);
+  await slipShowPrompt(s);
+  await slipSave(s);
+  return s;
+}
+async function slipOnMessage(msg) {
+  if (!msg || !msg.chat || msg.chat.id == null) return false;
+  const chatId = msg.chat.id, from = msg.from || {}, text = String(msg.text || '').trim();
+  const cmd = /^\/([a-z]+)(?:@\w+)?(?:\s+([\s\S]*))?$/i.exec(text);
+  if (cmd && cmd[1].toLowerCase() === 'slipid') {
+    await tgSend(chatId, 'Chat id: <code>' + tgEsc(chatId) + '</code>\nTitle: ' + tgEsc(msg.chat.title || msg.chat.first_name || '') + '\nType: ' + tgEsc(msg.chat.type || '') + '\n\nSend this id to Muse to switch on order slips in this chat.');
+    return true;
+  }
+  const hasImage = !!((msg.photo && msg.photo.length) || (msg.document && /^image\//i.test(msg.document.mime_type || '')));
+  if (hasImage && tgParseSku(msg.caption || '')) return false;                       // product photo for the SKU gallery: old flow
+  if (hasImage && msg.media_group_id && !msg.caption) return false;                  // an album picture without a caption = product photos (old flow); slips come as single photos
+  const allowed = await slipChatAllowed(chatId);
+  if (!allowed) {
+    // one short hint when a real slip lands in a chat that is not switched on (never for ordinary photos / albums)
+    if (!hasImage || msg.media_group_id) return false;
+    if (slipNow() - (SLIP_HINT_AT.get(String(chatId)) || 0) < 10 * 60 * 1000) return false;
+    const qr = await slipReadQr(msg).catch(() => null), p = qr ? slipParseQr(qr) : null;
+    if (p && p.orderNo) {
+      SLIP_HINT_AT.set(String(chatId), slipNow());
+      await tgSend(chatId, 'This chat is not switched on for order slips yet. Chat id: <code>' + tgEsc(chatId) + '</code> — send it to Muse.', { reply_to_message_id: msg.message_id, allow_sending_without_reply: true }).catch(() => {});
+    }
+    return false;
+  }
+  if (cmd) {
+    const c = cmd[1].toLowerCase();
+    if (c === 'help' || c === 'sliphelp' || c === 'start') { await tgSend(chatId, SLIP_HELP); return true; }
+    if (c === 'slip') {
+      const p = slipParseText(text);
+      if (!p) { await tgSend(chatId, 'Type the order number and SKU after /slip, e.g. <code>/slip 17797 1312</code>', { reply_to_message_id: msg.message_id, allow_sending_without_reply: true }); return true; }
+      await slipBegin(msg, p);
+      return true;
+    }
+    return false;
+  }
+  if (hasImage) {
+    const qr = await slipReadQr(msg).catch(e => { console.error('slip qr:', e.message); return null; });
+    let p = qr ? slipParseQr(qr) : null;
+    if (p && p.sample) { await tgSend(chatId, 'That is a sample label' + (p.code ? ' (' + tgEsc(p.code) + ')' : '') + ', not an order slip.', { reply_to_message_id: msg.message_id, allow_sending_without_reply: true }); return true; }
+    if (!p) p = slipParseText(msg.caption || '');
+    if (!p) {
+      const ask = await tgSend(chatId, '🤔 I could not read the QR on this picture. Reply to this message with the order number and SKU, e.g. <code>17797 1312</code>',
+        { reply_to_message_id: msg.message_id, allow_sending_without_reply: true, reply_markup: { force_reply: true, selective: true, input_field_placeholder: 'order SKU' } });
+      SLIP_ASKS.set(chatId + ':' + from.id, { msgId: ask.message_id, at: slipNow(), slipMsgId: msg.message_id });
+      return true;
+    }
+    await slipBegin(msg, p);
+    return true;
+  }
+  if (!text || from.id == null) return false;
+  // typed answers: metres / code for a pending edit, or order + SKU after "could not read the QR"
+  const replyTo = msg.reply_to_message ? msg.reply_to_message.message_id : null;
+  const mine = await slipSessionsFor(chatId, from.id);
+  const pend = mine.find(s => s.pending && (replyTo ? s.pending.msgId === replyTo : true));
+  if (pend) { await slipOnTyped(pend, msg); return true; }
+  const ask = SLIP_ASKS.get(chatId + ':' + from.id);
+  if (ask) {
+    const p = slipParseText(text);
+    if (p) { SLIP_ASKS.delete(chatId + ':' + from.id); tgDelete(chatId, ask.msgId); await slipBegin(msg, p, ask.slipMsgId); return true; }
+    if (replyTo === ask.msgId) { await tgSend(chatId, 'Please type the order number and SKU, e.g. <code>17797 1312</code>', { reply_to_message_id: msg.message_id, allow_sending_without_reply: true }); return true; }
+  }
+  return false;
+}
+async function slipOnTyped(s, msg) {
+  const p = s.pending, text = String(msg.text || '').trim();
+  const fail = async t => { await tgSend(s.chatId, '❌ ' + t + ' Reply again.', { reply_to_message_id: msg.message_id, allow_sending_without_reply: true }); };
+  if (p.kind === 'qty') {
+    const r = slipApplyEdit(s, 'qty', p.n, text);
+    if (r.error) return fail(r.error);
+    s.notice = r.skipped ? '⏭ Line ' + p.n + ' skipped (0 metres).' : '✏️ Line ' + p.n + ' set to ' + slipQty(r.qty) + '.';
+  } else if (p.kind === 'code') {
+    const f = await slipFindStock(text);
+    if (f.error) return fail(tgEsc(f.error));
+    const r = slipApplyEdit(s, 'fab', p.n, f.fab);
+    if (r.error) return fail(r.error);
+    s.notice = '🔀 Line ' + p.n + ' now uses ' + tgEsc(f.fab.code || 'QR ' + f.fab.fabricId) + ' ' + tgEsc([f.fab.name, f.fab.colour].filter(Boolean).join(' ')) + ' (this order only).' + (r.warn ? ' ⚠️ ' + tgEsc(r.warn) : '');
+  } else return;
+  s.pending = null; s.status = 'editing';
+  tgDelete(s.chatId, p.msgId);
+  await slipShowPrompt(s);
+  await slipSave(s);
+}
+async function slipOnCallback(cb) {
+  const d = slipParseCb(cb.data), from = cb.from || {};
+  let answered = false;
+  const ans = (text, alert) => { if (answered) return Promise.resolve(); answered = true; return tgAnswer(cb.id, text, alert); };
+  if (!d) return ans();
+  const s = await slipLoad(d.sid);
+  const bad = slipCanTouch(s, from.id);
+  if (bad) { await ans(bad, true); if (s && slipExpired(s) && SLIP_CLOSED.indexOf(s.status) === -1) await slipExpire(s); return; }
+  try { await slipAct(s, d.action, d.arg, ans); }
+  catch (e) { console.error('slip callback:', e.message); await ans('Something went wrong: ' + e.message.slice(0, 150), true); }
+  await ans();
+}
+async function slipAct(s, action, arg, ans) {
+  const n = parseInt(arg, 10);
+  const lineOf = () => s.lines.find(l => l.n === n && l.linked);
+  if (s.status === 'executing') return ans('Working on it - please wait.', true);
+  if (action === 'c') {
+    const was = s.status; s.status = 'cancelled';
+    let t = slipHeader(s) + '\n❌ Cancelled by ' + tgEsc(s.userName) + '.';
+    t += s.regDone ? ' ⚠️ The metres WERE already taken out of the Fabric register; the master was NOT assigned - do that in the tracker.' : (was === 'choosing_line' ? '' : ' Nothing was deducted or assigned.');
+    await slipShow(s, t, []); await slipDrop(s); return;
+  }
+  if (action === 'L') {
+    if (s.status !== 'choosing_line') return ans('Already chosen.', true);
+    const rec = ((await sbFetch('GET', `orders?id=eq.${n}&select=${SLIP_SEL}&limit=1`)) || [])[0];
+    const st = slipLineState(rec);
+    if (st.error) return ans(tgPlain(st.error), true);
+    await ans('Reading the fabrics…');
+    await slipFill(s, rec); await slipShowPrompt(s); await slipSave(s); return;
+  }
+  if (['m', 'b', 'k', 'ba', 'bo', 'bt', 'bx', 'p'].indexOf(action) !== -1 && s.status !== 'editing') return ans('Use ⬅️ Back first.', true);
+  if (action === 'm' || action === 'bt') {
+    const l = lineOf(); if (!l) return ans('That line is not on this slip.', true);
+    if (s.pending && s.pending.msgId) tgDelete(s.chatId, s.pending.msgId);
+    const txt = action === 'm' ? '✏️ Line ' + l.n + ' (' + tgEsc(l.part) + ') — reply with the new metres (now ' + slipQty(l.qty) + ' ' + tgEsc(l.unit) + '). Type 0 to skip it.'
+      : '⌨️ Line ' + l.n + ' (' + tgEsc(l.part) + ') — reply with the register code or QR no. of the roll to use for this order.';
+    const ask = await tgSend(s.chatId, txt, { reply_to_message_id: s.slipMsgId, allow_sending_without_reply: true, reply_markup: { force_reply: true, selective: true, input_field_placeholder: action === 'm' ? 'metres' : 'code or QR no.' } });
+    s.pending = { kind: action === 'm' ? 'qty' : 'code', n: l.n, msgId: ask.message_id };
+    await slipSave(s); return ans();
+  }
+  if (action === 'k') {
+    const r = slipApplyEdit(s, 'skip', n); if (r.error) return ans(r.error, true);
+    s.notice = r.skipped ? '⏭ Line ' + n + ' skipped - it will not be deducted.' : '↩️ Line ' + n + ' restored.';
+    await slipShowPrompt(s); await slipSave(s); return;
+  }
+  if (action === 'b') { const l = lineOf(); if (!l) return ans('That line is not on this slip.', true); s.view = 'barcode:' + l.n; await slipShow(s, slipBarcodeText(s, l), slipBarcodeKeyboard(s, l)); await slipSave(s); return; }
+  if (action === 'ba') {
+    const [ln, fid] = String(arg).split(':').map(x => parseInt(x, 10));
+    const l = s.lines.find(x => x.n === ln && x.linked); const a = l && (l.alts || []).find(x => Number(x.id) === fid);
+    if (!l || !a) return ans('That roll is not in the list any more.', true);
+    const r = slipApplyEdit(s, 'fab', ln, { fabricId: a.id, code: a.code, name: a.name, colour: a.colour, stock: a.stock, shelf: '', unit: a.unit });
+    if (r.error) return ans(r.error, true);
+    slipRefreshStock(s);
+    s.notice = '🔀 Line ' + ln + ' now uses ' + tgEsc(a.code || 'QR ' + a.id) + ' ' + tgEsc([a.name, a.colour].filter(Boolean).join(' ')) + ' (this order only).' + (r.warn ? ' ⚠️ ' + tgEsc(r.warn) : '');
+    await slipShowPrompt(s); await slipSave(s); return;
+  }
+  if (action === 'bo') { const r = slipApplyEdit(s, 'orig', n); if (r.error) return ans(r.error, true); s.notice = '↩️ Line ' + n + ' back to the sheet roll.'; await slipShowPrompt(s); await slipSave(s); return; }
+  if (action === 'bx') { s.notice = ''; await slipShowPrompt(s); await slipSave(s); return; }
+  if (action === 'p') {
+    const masters = await getActiveStaffNames('master');
+    if (!masters.length) return ans('There are no active masters in the tracker (Admin > Staff).', true);
+    s.masters = masters; s.status = 'choosing_master'; s.notice = ''; s.pending = null;
+    await slipShow(s, slipMasterText(s), slipMasterKeyboard(s)); await slipSave(s); return;
+  }
+  if (action === 'mc') {
+    if (s.status !== 'choosing_master') return ans('Use ⬅️ Back first.', true);
+    const m = (s.masters || [])[n]; if (!m) return ans('Choose a master from the list.', true);
+    s.master = m; s.status = 'confirming'; s.notice = '';
+    try { await doGetFabricInventory(); slipRefreshStock(s); } catch (e) {}
+    await slipShow(s, slipSummaryText(s), slipSummaryKeyboard(s)); await slipSave(s); return;
+  }
+  if (action === 'bk') {
+    if (s.status === 'confirming') { s.status = 'choosing_master'; s.notice = ''; await slipShow(s, slipMasterText(s), slipMasterKeyboard(s)); }
+    else if (s.status === 'choosing_master') { if (s.regDone) return ans('The metres are already deducted - choose the master.', true); s.status = 'editing'; s.notice = ''; await slipShowPrompt(s); }
+    else if (s.status === 'tracker_failed' || s.status === 'issued_wait') { s.status = 'choosing_master'; s.masters = await getActiveStaffNames('master'); s.notice = ''; await slipShow(s, slipMasterText(s), slipMasterKeyboard(s)); }
+    else return ans();
+    await slipSave(s); return;
+  }
+  if (action === 'cf') { if (s.status !== 'confirming') return ans('Use ⬅️ Back first.', true); return slipExecute(s, ans); }
+  if (action === 'am' || action === 'rt') {   // assign the master without touching the register (already issued / tracker retry)
+    if (s.status !== 'issued_wait' && s.status !== 'tracker_failed') return ans();
+    s.regDone = true; return slipExecute(s, ans);
+  }
+  return ans();
+}
+// Register call for Confirm. Reads the JSON itself (unlike fabRegCall) so 'alreadyIssued' and the short-stock list come through.
+async function slipRegIssue(s, ded) {
+  const base = fabRegBase();
+  const body = { orderNo: String(s.orderNo).replace(/^#/, ''), lineRef: String(s.orderId), sku: s.sku, master: s.master, by: s.userName, source: 'telegram-slip',
+    lines: ded.map(l => ({ fabricId: l.fabricId, qty: l.qty, component: l.component || 'fabric', material: slipName(l), unit: l.unit })) };
+  const ctl = new AbortController(); const t = setTimeout(() => ctl.abort(), 25000);
+  try {
+    const r = await fetch(base + (base.includes('?') ? '&' : '?') + new URLSearchParams({ resource: 'reservations', action: 'issue_custom' }), { method: 'POST', signal: ctl.signal, headers: { 'Content-Type': 'application/json', Accept: 'application/json' }, body: JSON.stringify(body) });
+    const j = await r.json().catch(() => null);
+    if (!j) return { ok: false, error: 'The Fabric & SKU register answered with something unreadable (HTTP ' + r.status + ').', network: true };
+    if (j.alreadyIssued) return { ok: true, alreadyIssued: true, lines: j.lines || [] };
+    if (j.ok) return { ok: true, issued: j.issued || [] };
+    if (/unknown resource/i.test(j.error || '')) return { ok: false, error: 'The Fabric & SKU register does not have update 56 yet (reservations/issue_custom) - upload api.php first.' };
+    return { ok: false, error: j.error || ('HTTP ' + r.status), short: Array.isArray(j.short) ? j.short : null };
+  } catch (e) { return { ok: false, error: 'Could not reach the Fabric & SKU register: ' + e.message, network: true }; }
+  finally { clearTimeout(t); }
+}
+// Confirm: claim the session (double-tap safe), re-check the line + master, deduct in the register, then assign in the
+// tracker. If the register deducted but the tracker failed, the session stays open for a retry of the tracker part only.
+async function slipExecute(s, ans) {
+  const prev = s.status;
+  s.status = 'executing'; SLIP_SESS.set(s.id, s);
+  await ans('Working…');
+  await slipSave(s);
+  let rec = null, masters = [];
+  try {
+    rec = ((await sbFetch('GET', `orders?id=eq.${s.orderId}&select=${SLIP_SEL}&limit=1`)) || [])[0];
+    const st = slipLineState(rec);
+    if (st.error) { s.status = 'cancelled'; await slipShow(s, slipHeader(s) + '\n❌ ' + st.error + (s.regDone ? '\n⚠️ The metres WERE already taken out of the Fabric register.' : ''), []); await slipDrop(s); return; }
+    masters = await getActiveStaffNames('master');
+    if (masters.indexOf(s.master) === -1) { s.status = 'choosing_master'; s.masters = masters; s.notice = '⚠️ ' + tgEsc(s.master) + ' is no longer an active master - choose again.'; await slipShow(s, slipMasterText(s), slipMasterKeyboard(s)); await slipSave(s); return; }
+    const blocked = masterBlockReason(rec);   // same rule as the tracker's Master column - checked BEFORE any metres leave the register
+    if (blocked && !s.regDone) { s.status = 'editing'; s.notice = '❌ <b>Nothing was deducted and no master was assigned.</b> ' + tgEsc(blocked); await slipShowPrompt(s); await slipSave(s); return; }
+  } catch (e) { s.status = 'confirming'; s.notice = '⚠️ Could not read the tracker: ' + tgEsc(e.message) + ' - try again.' + (prev !== 'confirming' ? ' (nothing was deducted by this tap)' : ''); await slipShow(s, slipSummaryText(s), slipSummaryKeyboard(s)); await slipSave(s); return; }
+  const ded = s.lines.filter(slipDeductible);
+  if (ded.length && !s.regDone) {
+    const reg = await slipRegIssue(s, ded);
+    if (reg.alreadyIssued) {
+      s.status = 'issued_wait'; s.regResult = reg;
+      const lines = (reg.lines || []).map(l => '• ' + (l.code ? '<code>' + tgEsc(l.code) + '</code> · ' : '') + 'QR ' + (l.fabricId || l.qrCode) + ' ' + tgEsc([l.name, l.colour].filter(Boolean).join(' ')) + ' — ' + slipQty(l.qty) + ' ' + tgEsc(l.unit || 'm') + (l.issuedAt ? ' (' + tgEsc(String(l.issuedAt).slice(0, 16)) + ')' : '')).join('\n');
+      await slipShow(s, slipHeader(s) + '\n⚠️ <b>The Fabric register already took the metres out for this order line earlier:</b>\n' + (lines || '(no detail)') + '\n\n<b>Nothing was deducted again.</b> Give the line to Master ' + tgEsc(s.master) + ' anyway?',
+        [[{ text: '👷 Assign master anyway (no deduction)', callback_data: slipCb(s.id, 'am') }], [{ text: '⬅️ Back', callback_data: slipCb(s.id, 'bk') }, { text: '❌ Cancel', callback_data: slipCb(s.id, 'c') }]]);
+      await slipSave(s); return;
+    }
+    if (!reg.ok) {
+      if (reg.short) { const by = {}; reg.short.forEach(x => { by[Number(x.fabricId)] = x; }); s.lines.forEach(l => { const x = l.linked && by[Number(l.fabricId)]; if (x) l.stock = Number(x.have); }); }
+      if (reg.network) { s.status = 'confirming'; s.notice = '⚠️ ' + tgEsc(reg.error) + ' Nothing is known to be deducted. Tap Confirm again - the register never deducts the same slip twice.'; await slipShow(s, slipSummaryText(s), slipSummaryKeyboard(s)); }
+      else { s.status = 'editing'; s.notice = '❌ <b>Nothing was deducted and no master was assigned.</b> ' + tgEsc(reg.error) + ' Change the metres or the barcode, or skip the line, then try again.'; await slipShowPrompt(s); }
+      await slipSave(s); return;
+    }
+    s.regDone = true; s.regResult = reg;
+    await slipSave(s);                        // the deduction is a fact now - remembered before the tracker is touched
+  } else if (!ded.length && !s.regResult) s.regResult = { ok: true, issued: [] };
+  try {
+    await slipAssign(s, rec, masters);
+  } catch (e) {
+    console.error('slip assign:', e.message);
+    s.status = 'tracker_failed'; s.expiresAt = Math.max(s.expiresAt, slipNow() + 24 * 3600e3);
+    const iss = (s.regResult && s.regResult.issued) || [];
+    await slipShow(s, slipHeader(s) + '\n⚠️ <b>Metres ' + (iss.length ? 'WERE taken out of the Fabric register' : 'did not need deducting') + ', but the tracker assignment FAILED:</b> ' + tgEsc(e.message) + '\n' + iss.map(l => '• ' + tgEsc(l.code || 'QR ' + l.fabricId) + ' ' + slipQty(l.qty) + ' ' + tgEsc(l.unit || 'm')).join('\n') + '\n\nTap Retry to assign Master ' + tgEsc(s.master) + ' again - nothing will be deducted twice.',
+      [[{ text: '🔁 Retry tracker assignment', callback_data: slipCb(s.id, 'rt') }], [{ text: '👷 Choose another master', callback_data: slipCb(s.id, 'bk') }, { text: '❌ Close', callback_data: slipCb(s.id, 'c') }]]);
+    await slipSave(s);
+  }
+}
+async function slipAssign(s, rec, masters) {
+  const who = s.userName + ' (Telegram)';
+  const patch = { fabric_status: 'Available', fabric_source: /^RM:/.test(rec.fabric_source || '') ? rec.fabric_source : null, fabric_purchase_status: null, rework_note: null };
+  const r = await assignMasterToLine(rec, s.master, patch, masters);
+  if (!r.success) throw new Error(r.error);
+  _fabInvCache = { at: 0, data: null };
+  const line = { orderId: rec.id, orderNo: rec.order_no, sku: rec.sku }, iss = (s.regResult && s.regResult.issued) || [];
+  if (iss.length) logOrderEvent(line, 'fabric', 'Fabric issued via Telegram slip: ' + iss.map(l => (l.code || 'QR ' + l.fabricId) + ' ' + [l.name, l.colour].filter(Boolean).join(' ') + ' ' + slipQty(l.qty) + ' ' + (l.unit || 'm') + ' (' + slipQty(l.stockBefore) + ' → ' + slipQty(l.stockAfter) + ')').join(', '), who);
+  else if (s.regResult && s.regResult.alreadyIssued) logOrderEvent(line, 'fabric', 'Telegram slip: the register had already issued the fabric for this line - not deducted again', who);
+  logOrderEvent(line, 'cutting', `In cutting — assigned to Master: ${s.master} (Telegram slip)`, who);
+  s.status = 'done'; s.doneAt = slipNow();
+  await slipShow(s, slipReceiptText(s, s.regResult), []);
+  await slipDrop(s);
+}
 async function doGetSkuImages(params) {
   const sku = (params.sku || '').toString().trim().toUpperCase();
   if (!sku) return { success: false, error: 'No SKU.' };
@@ -3480,15 +4171,27 @@ async function doUpdateMaster(params) {
   if (masters.indexOf(master) === -1) {
     return { success: false, error: 'Unknown master: ' + master };
   }
-  {
-    const rec = await loadEmbRec(row);
-    if (rec && !rec.master && rec.mach_emb_person === 'Abdullah' && ['NEED', 'RED', 'RCVD', 'WORK', 'PAUSE', 'DONE', 'GREEN'].indexOf(parseEmbValue(rec.machine_emb).code) !== -1) {
-      return { success: false, error: 'Abdullah must finish the machine embroidery and the admin must receive it before a master is chosen.' };
-    }
+  const rec = (await loadEmbRec(row)) || { id, order_no: await getOrderNo(row) };
+  return assignMasterToLine(rec, master, null, masters);
+}
+// Release 112: one place that gives a line to a master - the tracker's Master column (doUpdateMaster) and the Telegram
+// order-slip bot share it. Same rules and side effects as before: the master must be on the active roster; a piece
+// Abdullah still has for machine embroidery cannot get a master; master_assigned_at is set and master_work cleared;
+// shop log line + push to the master. `extraPatch` lets the slip bot set the fabric status in the same update.
+function masterBlockReason(rec) {
+  if (rec && !rec.master && rec.mach_emb_person === 'Abdullah' && ['NEED', 'RED', 'RCVD', 'WORK', 'PAUSE', 'DONE', 'GREEN'].indexOf(parseEmbValue(rec.machine_emb).code) !== -1) {
+    return 'Abdullah must finish the machine embroidery and the admin must receive it before a master is chosen.';
   }
-  await sbUpdate('orders', id, { master, master_assigned_at: new Date().toISOString(), master_work: null });
-  pushShopifyUpdate(await getOrderNo(row), `In cutting — assigned to Master: ${master}`);
-  notifyStaff('master', master, 'New order to cut', 'Order ' + (await getOrderNo(row)) + ' is assigned to you.');
+  return '';
+}
+async function assignMasterToLine(rec, master, extraPatch, mastersKnown) {
+  const masters = mastersKnown || await getActiveStaffNames('master');
+  if (masters.indexOf(master) === -1) return { success: false, error: 'Unknown master: ' + master };
+  const blocked = masterBlockReason(rec);
+  if (blocked) return { success: false, error: blocked };
+  await sbUpdate('orders', rec.id, Object.assign({}, extraPatch || {}, { master, master_assigned_at: new Date().toISOString(), master_work: null }));
+  pushShopifyUpdate(rec.order_no, `In cutting — assigned to Master: ${master}`);
+  notifyStaff('master', master, 'New order to cut', 'Order ' + rec.order_no + ' is assigned to you.');
   return { success: true };
 }
 
@@ -5837,6 +6540,7 @@ async function embTimesBackfill() {
 setTimeout(embTimesBackfill, 20000);
 async function cfgGet(key) { const r = await sbFetch('GET', `app_config?key=eq.${encodeURIComponent(key)}&select=value&limit=1`); if (!r || !r[0]) return null; try { return JSON.parse(r[0].value); } catch (e) { return null; } }
 async function cfgSet(key, val) { await sbFetch('POST', 'app_config', { key, value: JSON.stringify(val) }, { Prefer: 'resolution=merge-duplicates,return=minimal' }); }
+async function cfgDel(key) { await sbFetch('DELETE', `app_config?key=eq.${encodeURIComponent(key)}`, undefined, { Prefer: 'return=minimal' }); }   // Release 112
 async function devLog(entry) { const l = (await cfgGet('dev_log')) || []; l.unshift(Object.assign({ at: new Date().toISOString() }, entry)); await cfgSet('dev_log', l.slice(0, 80)); }
 async function stageGet() { return (await cfgGet('dev_stage')) || { files: {} }; }
 async function stageSet(s) { await cfgSet('dev_stage', s); }
@@ -6371,6 +7075,14 @@ app.post(['/ceo-mcp', '/ceo-mcp/:key'], async (req, res) => {
 });
 app.get(['/ceo-mcp', '/ceo-mcp/:key'], (req, res) => res.status(405).set('Allow', 'POST').json({ jsonrpc: '2.0', error: { code: -32000, message: 'Use POST (MCP streamable HTTP).' }, id: null }));
 
-app.listen(PORT, () => {
-  console.log(`Production Tracker backend listening on port ${PORT}`);
-});
+// Release 112: when another script requires this file (the local tests in automations/automation6-tests) the server does
+// not start and the order-slip bot's pure helpers are exposed instead. `node server.js` (Render) starts it as always.
+if (require.main === module) {
+  app.listen(PORT, () => {
+    console.log(`Production Tracker backend listening on port ${PORT}`);
+  });
+} else {
+  module.exports = { tgParseSku, slipParseQr, slipParseText, slipCb, slipParseCb, slipApplyEdit, slipCanTouch, slipLineState, slipBase, slipSkuMatch, slipDeductible,
+    slipPromptText, slipPromptKeyboard, slipBarcodeText, slipBarcodeKeyboard, slipMasterText, slipMasterKeyboard, slipSummaryText, slipSummaryKeyboard, slipReceiptText,
+    slipDecodeImage, slipShrink, tgEsc, tgPlain, SLIP_TTL_MS };
+}
