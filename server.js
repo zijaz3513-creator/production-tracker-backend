@@ -838,7 +838,9 @@ app.post('/telegram/:secret', async (req, res) => {
 // shelf), lets the poster edit metres / pick another roll (barcode) / skip a part, then asks which master gets the
 // order. Confirm = the metres leave the register (register update 56: reservations/issue_custom - one transaction,
 // never floors at 0, never deducts the same line twice) AND the line is given to that master in the tracker, with a
-// receipt. A barcode change here affects only this order, never the SKU sheet.
+// receipt. Release 113: a barcode change on a line is ALSO saved to that SKU's sheet in the register (FUSS) on Confirm,
+// before any metres leave (register update 53: skus/set_line), so the next slip of the same SKU shows the new barcode.
+// Metres edits never touch the sheet.
 // Set-up: the group must be switched on - env TELEGRAM_SLIP_CHAT_IDS (comma list) and/or app_config key
 // 'tg_slip_chats' (JSON array of chat ids). /slipid in any chat replies with that chat's id. Sessions live in memory and
 // in app_config ('tg_slip:<id>') so a redeploy does not lose an open slip; they expire after 60 minutes.
@@ -857,7 +859,8 @@ const SLIP_HELP = '<b>Order slips</b>\n' +
   '1. Post a photo of the printed order slip here (the QR must be visible).\n' +
   '2. Check the fabrics: ✏️ metres, 🔀 barcode (another roll of the same fabric), ⏭ skip a line.\n' +
   '3. Tap 👷 Choose master, pick the master, then ✅ Confirm.\n' +
-  'The metres leave the Fabric register and the order goes to that master in the tracker - you get a receipt.\n\n' +
+  'The metres leave the Fabric register and the order goes to that master in the tracker - you get a receipt.\n' +
+  'A changed barcode is also saved to the SKU sheet in FUSS, so the next slip of that SKU shows the new barcode. Changed metres are for this order only.\n\n' +
   'No QR on the slip? Type <code>/slip ORDER SKU</code>, e.g. <code>/slip 17797 1312</code>.\n' +
   'Only the person who posted the slip can edit or confirm it. A slip expires after 60 minutes.';
 
@@ -973,6 +976,65 @@ function slipApplyEdit(s, kind, n, value) {
   return { error: 'Unknown edit.' };
 }
 
+// ---- Release 113: barcode changes go to the SKU sheet in FUSS (pure decisions) ----
+// The register SKU the sheet belongs to: the register's own SKU string when the sheet was read, else the base SKU the
+// way doSetSkuFabric derives it (981-M-55 -> 981, case kept).
+function slipSheetSku(s) {
+  if (s && s.sheet && s.sheet.sku) return String(s.sheet.sku);
+  const raw = String((s && s.sku) || '').trim(), p0 = raw.split(/[-_\s\/]+/)[0];
+  return /^\d+[a-z]?$/i.test(p0) ? p0 : raw;
+}
+// How the register finds the sheet line: its id (newest sessions), else component + nth (register update 53 accepts
+// both; after a FUSS draft is applied the ids change, so both are sent when known). null = an old session line that
+// carries neither - that line's barcode cannot be saved from this slip (never a crash).
+function slipSheetRef(l) {
+  if (!l) return null;
+  const ref = {};
+  if (l.lineId != null && Number(l.lineId) > 0) ref.lineId = Number(l.lineId);
+  if (l.component && l.nth != null && l.nth !== '' && !isNaN(Number(l.nth))) { ref.component = String(l.component); ref.nth = Number(l.nth); }
+  return ref.lineId || ref.component ? ref : null;
+}
+// What the sheet holds for this line right now: the roll saved earlier in this session, else the roll the sheet had.
+const slipSheetHas = l => (l && l.sheetSaved && l.sheetSaved.fabricId) ? l.sheetSaved : (l && l.orig) ? l.orig : null;
+// A line needs the sheet corrected when its roll differs from what the sheet holds. Metres do not count; a skipped line
+// still counts (the correction is for the SKU, not this order); back to the sheet's roll = nothing to save.
+function slipSheetNeeds(l) {
+  if (!l || !l.linked || !l.fabricId) return false;
+  const has = slipSheetHas(l);
+  return !!has && Number(has.fabricId) !== Number(l.fabricId);
+}
+// { save: [lines the register can update], noRef: [changed lines an old session cannot address] }
+function slipSheetChanges(s) {
+  const out = { save: [], noRef: [] };
+  ((s && s.lines) || []).forEach(l => { if (!slipSheetNeeds(l)) return; (slipSheetRef(l) ? out.save : out.noRef).push(l); });
+  return out;
+}
+// POST skus/set_line body - the exact stock item (fabricId wins in the register; code is for the log), never metres,
+// so the sheet's metres per piece stay as they are even when the order's metres were edited.
+function slipSheetPayload(s, l) {
+  const ref = slipSheetRef(l); if (!ref) return null;
+  const body = Object.assign({ sku: slipSheetSku(s) }, ref, { fabricId: Number(l.fabricId), by: String((s && s.userName) || '') + ' (Telegram slip)' });
+  if (l.code) body.code = String(l.code);
+  return body;
+}
+const slipRoll = x => x ? (x.code || ('QR ' + x.fabricId)) : '?';
+// "Main fabric 5010001 → 5010002" (HTML-escaped)
+const slipSheetLine = l => { const has = slipSheetHas(l); return tgEsc(l.part) + ' ' + tgEsc(slipRoll(has)) + ' → ' + tgEsc(slipRoll(l)); };
+// "💾 Will also save to FUSS: ..." lines for the prompt / summary ('' when nothing changed)
+function slipSheetPlan(s) {
+  const c = slipSheetChanges(s), sku = tgEsc(slipSheetSku(s));
+  let t = '';
+  c.save.forEach(l => { t += '💾 Will also save to FUSS for SKU ' + sku + ': ' + slipSheetLine(l) + (l.skipped ? ' (line skipped here - not deducted, but the SKU sheet is corrected)' : '') + '\n'; });
+  c.noRef.forEach(l => { t += '⚠️ ' + slipSheetLine(l) + ' is used for this order only - this slip is too old to save it to FUSS. Post the slip again if the sheet must change.\n'; });
+  return t;
+}
+// "💾 Saved to FUSS for SKU 1312: ..." lines for the receipt / cancel / expiry texts ('' when nothing was saved)
+function slipSheetDone(s) {
+  const done = ((s && s.lines) || []).filter(l => l.sheetSaved && l.sheetSaved.fabricId);
+  if (!done.length) return '';
+  return done.map(l => '💾 Saved to FUSS for SKU ' + tgEsc(slipSheetSku(s)) + ': ' + tgEsc(l.part) + ' ' + tgEsc(slipRoll(l.sheetSaved.from)) + ' → ' + tgEsc(slipRoll(l.sheetSaved))).join('\n') + '\n';
+}
+
 // ---- message texts + keyboards (pure) ----
 function slipHeader(s) {
   const L = s.line || {};
@@ -1000,6 +1062,8 @@ function slipPromptText(s) {
     t += l.n + '. ' + (l.skipped ? '⏭ <s>' : '') + tgEsc(l.part) + ' — ' + slipFab(l) + ' — ' + tgEsc(slipName(l)) + ' — <b>' + slipQty(l.qty) + ' ' + tgEsc(l.unit) + '</b>' + (l.skipped ? '</s> skipped' : '');
     t += ' (stock ' + (l.stock == null ? '?' : slipQty(l.stock)) + (l.shelf ? ', shelf ' + tgEsc(l.shelf) : '') + ')' + (low && !l.skipped ? ' ⚠️ not enough' : '') + (l.changed ? ' ✏️' : '') + '\n';
   });
+  const plan = slipSheetPlan(s);
+  if (plan) t += '\n' + plan;
   const n = s.lines.filter(slipDeductible).length;
   t += '\n' + n + ' line' + (n === 1 ? '' : 's') + ' will be deducted. Posted by ' + tgEsc(s.userName) + ' · expires ' + slipKw(s.expiresAt);
   return t;
@@ -1016,7 +1080,7 @@ function slipPromptKeyboard(s) {
 }
 function slipBarcodeText(s, l) {
   return slipHeader(s) + '\n🔀 <b>Barcode for line ' + l.n + ' (' + tgEsc(l.part) + ')</b>\nNow: ' + slipFab(l) + ' ' + tgEsc(slipName(l)) + ' (stock ' + (l.stock == null ? '?' : slipQty(l.stock)) + ')\n' +
-    'Choose another roll of the same fabric, or type a code / QR no. This changes only this order, not the SKU sheet.';
+    'Choose another roll of the same fabric, or type a code / QR no. On Confirm the new barcode is also saved to the SKU sheet in FUSS (SKU ' + tgEsc(slipSheetSku(s)) + '), so the next slip of this SKU shows it. The sheet\'s metres are not changed.';
 }
 function slipBarcodeKeyboard(s, l) {
   const rows = [];
@@ -1040,16 +1104,20 @@ function slipSummaryText(s) {
   const cur = (s.line && s.line.master) || '';
   let t = slipHeader(s) + (s.notice ? '\n' + s.notice + '\n' : '') + '\n<b>Please check, then Confirm</b>\n👷 Master: <b>' + tgEsc(s.master) + '</b>' + (cur && cur !== s.master ? ' (replaces ' + tgEsc(cur) + ')' : cur === s.master ? ' (already assigned - will be assigned again now)' : '') + '\n\n<b>Deduct from the Fabric register</b>\n';
   const ded = s.lines.filter(slipDeductible);
-  if (!ded.length) t += s.regDone ? '(already done)\n' : '(nothing - no line with a barcode)\n';
-  ded.forEach(l => { const after = l.stock == null ? null : Math.round((Number(l.stock) - l.qty) * 1000) / 1000; t += '• ' + slipFab(l) + ' ' + tgEsc(slipName(l)) + ' — <b>' + slipQty(l.qty) + ' ' + tgEsc(l.unit) + '</b> (' + (l.stock == null ? '?' : slipQty(l.stock)) + ' → ' + (after == null ? '?' : slipQty(after)) + ')' + (after != null && after < 0 ? ' ⚠️ not enough stock' : '') + '\n'; });
+  if (s.regDone) t += '(already taken out earlier - nothing will be deducted again)\n';
+  else if (!ded.length) t += '(nothing - no line with a barcode)\n';
+  else ded.forEach(l => { const after = l.stock == null ? null : Math.round((Number(l.stock) - l.qty) * 1000) / 1000; t += '• ' + slipFab(l) + ' ' + tgEsc(slipName(l)) + ' — <b>' + slipQty(l.qty) + ' ' + tgEsc(l.unit) + '</b> (' + (l.stock == null ? '?' : slipQty(l.stock)) + ' → ' + (after == null ? '?' : slipQty(after)) + ')' + (after != null && after < 0 ? ' ⚠️ not enough stock' : '') + '\n'; });
   const sk = s.lines.filter(l => l.linked && l.skipped), un = s.lines.filter(l => !l.linked);
   if (sk.length) t += 'Skipped: ' + sk.map(l => '#' + l.n + ' ' + tgEsc(l.part)).join(', ') + '\n';
   if (un.length) t += 'Not deducted (no barcode): ' + un.map(l => tgEsc(l.part) + ' ' + slipQty(l.qty) + ' ' + tgEsc(l.unit)).join(', ') + '\n';
   if (s.prior && s.prior.length) t += '⚠️ Metres were already taken out for this order + SKU before - make sure this is not a double deduction.\n';
+  const plan = slipSheetPlan(s), done = slipSheetDone(s);   // Release 113
+  if (plan || done) t += '\n<b>SKU sheet (FUSS)</b>\n' + done + plan;
   return t;
 }
 function slipSummaryKeyboard(s) {
-  return [[{ text: '✅ Confirm — deduct + assign', callback_data: slipCb(s.id, 'cf') }], [{ text: '⬅️ Back', callback_data: slipCb(s.id, 'bk') }, { text: '❌ Cancel', callback_data: slipCb(s.id, 'c') }]];
+  const fuss = slipSheetChanges(s).save.length > 0;
+  return [[{ text: fuss ? '✅ Confirm — save to FUSS + deduct + assign' : '✅ Confirm — deduct + assign', callback_data: slipCb(s.id, 'cf') }], [{ text: '⬅️ Back', callback_data: slipCb(s.id, 'bk') }, { text: '❌ Cancel', callback_data: slipCb(s.id, 'c') }]];
 }
 function slipReceiptText(s, r) {
   const cur = (s.line && s.line.master) || '';
@@ -1060,6 +1128,8 @@ function slipReceiptText(s, r) {
   const sk = s.lines.filter(l => l.linked && l.skipped), un = s.lines.filter(l => !l.linked);
   if (sk.length) t += 'Skipped: ' + sk.map(l => '#' + l.n + ' ' + tgEsc(l.part)).join(', ') + '\n';
   if (un.length) t += 'Not deducted (no barcode): ' + un.map(l => tgEsc(l.part)).join(', ') + '\n';
+  const done = slipSheetDone(s);   // Release 113
+  if (done) t += '\n' + done;
   t += '\n<b>Tracker</b>: line given to Master ' + tgEsc(s.master) + (cur && cur !== s.master ? ' (was ' + tgEsc(cur) + ')' : '') + ', fabric Available.\n';
   t += 'By ' + tgEsc(s.userName) + ' · ' + slipKw(s.doneAt || slipNow()) + ' (Kuwait)';
   return t;
@@ -1096,7 +1166,8 @@ async function slipExpire(s) {
   if (!s || SLIP_CLOSED.indexOf(s.status) !== -1 || s.status === 'executing') return;
   s.status = 'expired';
   const extra = s.regDone ? '\n⚠️ The metres WERE taken out of the Fabric register, but the tracker assignment was not done - give the line to the master in the tracker.' : ' Nothing was deducted or assigned.';
-  if (s.messageId) { try { await tgEdit(s.chatId, s.messageId, slipHeader(s) + '\n⏰ This slip expired after 60 minutes without Confirm.' + extra + ' Post the slip again.', []); } catch (e) {} }
+  const done = slipSheetDone(s);   // Release 113: a sheet correction that already happened stays
+  if (s.messageId) { try { await tgEdit(s.chatId, s.messageId, slipHeader(s) + '\n⏰ This slip expired after 60 minutes without Confirm.' + extra + ' Post the slip again.' + (done ? '\n' + done : ''), []); } catch (e) {} }
   await slipDrop(s);
 }
 const _slipSweep = setInterval(() => {
@@ -1192,10 +1263,12 @@ async function slipResolveLine(p) {
 }
 async function slipBuildSheet(rec) {
   const f = await doSkuFabrics({ sku: rec.sku });
-  const out = { found: !!(f.success && f.found), name: f.name || '', status: f.status || '', missing: f.missing || [], regError: f.success ? '' : (f.error || 'Could not read the Fabric & SKU register.'), lines: [] };
+  const out = { found: !!(f.success && f.found), sku: f.found ? String(f.sku || '') : '', name: f.name || '', status: f.status || '', missing: f.missing || [], regError: f.success ? '' : (f.error || 'Could not read the Fabric & SKU register.'), lines: [] };
   (f.lines || []).forEach((l, i) => {
     const linked = !!l.linked;
-    out.lines.push({ n: i + 1, part: l.part, component: l.component, linked, fabricId: linked ? Number(l.id) : null, code: l.code || '', name: l.name || '', colour: l.color || '', type: l.type || '',
+    // Release 113: lineId + nth (+ component) are how the register finds this sheet line when a barcode change is saved to FUSS
+    out.lines.push({ n: i + 1, part: l.part, component: l.component, lineId: l.lineId != null ? Number(l.lineId) : null, nth: l.nth != null ? Number(l.nth) : null, sheetSaved: null,
+      linked, fabricId: linked ? Number(l.id) : null, code: l.code || '', name: l.name || '', colour: l.color || '', type: l.type || '',
       qty: Number(l.qty) || 0, origQty: Number(l.qty) || 0, unit: l.unit || 'm', stock: l.stock == null ? null : Number(l.stock), shelf: l.shelf || '', skipped: false, changed: false,
       orig: linked ? { fabricId: Number(l.id), code: l.code || '', name: l.name || '', colour: l.color || '', stock: l.stock == null ? null : Number(l.stock), shelf: l.shelf || '', unit: l.unit || 'm' } : null,
       alts: (l.alts || []).slice(0, 8).map(a => ({ id: Number(a.id), code: a.code || '', name: a.name || '', colour: a.color || '', stock: Number(a.stock) || 0, unit: a.unit || 'm', main: !!a.main })) });
@@ -1244,7 +1317,7 @@ async function slipFill(s, rec) {
   Object.assign(s, { orderNo: rec.order_no, sku: rec.sku, row: rec.id + 2, orderId: rec.id, status: 'editing', pending: null, notice: '', view: '',
     line: { garment: rec.garment_type || '', size: rec.size || '', length: rec.length || '', stage: ceoStage(rec, null), master: rec.master || '', fabricStatus: rec.fabric_status || '', fabricSource: rec.fabric_source || '', orderType: rec.order_type || '' } });
   const [sheet, prior] = await Promise.all([slipBuildSheet(rec), slipPriorUses(rec.order_no, rec.sku)]);
-  s.sheet = { found: sheet.found, name: sheet.name, status: sheet.status, missing: sheet.missing, regError: sheet.regError };
+  s.sheet = { found: sheet.found, sku: sheet.sku || '', name: sheet.name, status: sheet.status, missing: sheet.missing, regError: sheet.regError };
   s.lines = sheet.lines; s.prior = prior;
 }
 async function slipShow(s, html, keyboard) {
@@ -1346,7 +1419,7 @@ async function slipOnTyped(s, msg) {
     if (f.error) return fail(tgEsc(f.error));
     const r = slipApplyEdit(s, 'fab', p.n, f.fab);
     if (r.error) return fail(r.error);
-    s.notice = '🔀 Line ' + p.n + ' now uses ' + tgEsc(f.fab.code || 'QR ' + f.fab.fabricId) + ' ' + tgEsc([f.fab.name, f.fab.colour].filter(Boolean).join(' ')) + ' (this order only).' + (r.warn ? ' ⚠️ ' + tgEsc(r.warn) : '');
+    s.notice = '🔀 Line ' + p.n + ' now uses ' + tgEsc(f.fab.code || 'QR ' + f.fab.fabricId) + ' ' + tgEsc([f.fab.name, f.fab.colour].filter(Boolean).join(' ')) + (slipSheetNeeds(s.lines.find(x => x.n === Number(p.n))) ? ' - saved to FUSS on Confirm.' : '.') + (r.warn ? ' ⚠️ ' + tgEsc(r.warn) : '');
   } else return;
   s.pending = null; s.status = 'editing';
   tgDelete(s.chatId, p.msgId);
@@ -1373,6 +1446,7 @@ async function slipAct(s, action, arg, ans) {
     const was = s.status; s.status = 'cancelled';
     let t = slipHeader(s) + '\n❌ Cancelled by ' + tgEsc(s.userName) + '.';
     t += s.regDone ? ' ⚠️ The metres WERE already taken out of the Fabric register; the master was NOT assigned - do that in the tracker.' : (was === 'choosing_line' ? '' : ' Nothing was deducted or assigned.');
+    const done = slipSheetDone(s); if (done) t += '\n' + done;   // Release 113: a sheet correction that already happened stays
     await slipShow(s, t, []); await slipDrop(s); return;
   }
   if (action === 'L') {
@@ -1388,7 +1462,7 @@ async function slipAct(s, action, arg, ans) {
     const l = lineOf(); if (!l) return ans('That line is not on this slip.', true);
     if (s.pending && s.pending.msgId) tgDelete(s.chatId, s.pending.msgId);
     const txt = action === 'm' ? '✏️ Line ' + l.n + ' (' + tgEsc(l.part) + ') — reply with the new metres (now ' + slipQty(l.qty) + ' ' + tgEsc(l.unit) + '). Type 0 to skip it.'
-      : '⌨️ Line ' + l.n + ' (' + tgEsc(l.part) + ') — reply with the register code or QR no. of the roll to use for this order.';
+      : '⌨️ Line ' + l.n + ' (' + tgEsc(l.part) + ') — reply with the register code or QR no. of the roll to use. On Confirm it is also saved to the SKU sheet in FUSS.';
     const ask = await tgSend(s.chatId, txt, { reply_to_message_id: s.slipMsgId, allow_sending_without_reply: true, reply_markup: { force_reply: true, selective: true, input_field_placeholder: action === 'm' ? 'metres' : 'code or QR no.' } });
     s.pending = { kind: action === 'm' ? 'qty' : 'code', n: l.n, msgId: ask.message_id };
     await slipSave(s); return ans();
@@ -1406,7 +1480,7 @@ async function slipAct(s, action, arg, ans) {
     const r = slipApplyEdit(s, 'fab', ln, { fabricId: a.id, code: a.code, name: a.name, colour: a.colour, stock: a.stock, shelf: '', unit: a.unit });
     if (r.error) return ans(r.error, true);
     slipRefreshStock(s);
-    s.notice = '🔀 Line ' + ln + ' now uses ' + tgEsc(a.code || 'QR ' + a.id) + ' ' + tgEsc([a.name, a.colour].filter(Boolean).join(' ')) + ' (this order only).' + (r.warn ? ' ⚠️ ' + tgEsc(r.warn) : '');
+    s.notice = '🔀 Line ' + ln + ' now uses ' + tgEsc(a.code || 'QR ' + a.id) + ' ' + tgEsc([a.name, a.colour].filter(Boolean).join(' ')) + (slipSheetNeeds(l) ? ' - saved to FUSS on Confirm.' : '.') + (r.warn ? ' ⚠️ ' + tgEsc(r.warn) : '');
     await slipShowPrompt(s); await slipSave(s); return;
   }
   if (action === 'bo') { const r = slipApplyEdit(s, 'orig', n); if (r.error) return ans(r.error, true); s.notice = '↩️ Line ' + n + ' back to the sheet roll.'; await slipShowPrompt(s); await slipSave(s); return; }
@@ -1455,8 +1529,37 @@ async function slipRegIssue(s, ded) {
   } catch (e) { return { ok: false, error: 'Could not reach the Fabric & SKU register: ' + e.message, network: true }; }
   finally { clearTimeout(t); }
 }
-// Confirm: claim the session (double-tap safe), re-check the line + master, deduct in the register, then assign in the
-// tracker. If the register deducted but the tracker failed, the session stays open for a retry of the tracker part only.
+// Release 113: save every changed barcode to the SKU sheet in the register (FUSS) - one skus/set_line per line, in order,
+// never metres. A line that is saved is marked (l.sheetSaved) so a retry does not redo it, and the correction stands
+// even if the deduction or the assignment fails afterwards. Returns { saved: [lines], failed: [{ l, error }], noRef: [lines] }.
+async function slipSheetSave(s, rec) {
+  const c = slipSheetChanges(s), out = { saved: [], failed: [], noRef: c.noRef }, who = s.userName + ' (Telegram slip)';
+  const line = rec ? { orderId: rec.id, orderNo: rec.order_no, sku: rec.sku } : { orderId: s.orderId, orderNo: s.orderNo, sku: s.sku };
+  c.noRef.forEach(l => console.error('slip sheet: line ' + l.n + ' (' + l.part + ') of SKU ' + slipSheetSku(s) + ' has no lineId / nth (old session) - barcode not saved to FUSS'));
+  for (const l of c.save) {
+    const body = slipSheetPayload(s, l), from = slipSheetHas(l);
+    try {
+      const j = await fabRegCall('POST', { resource: 'skus', action: 'set_line' }, body);
+      const fab = (j && j.fabric) || {};
+      l.sheetSaved = { fabricId: Number(fab.id) || Number(l.fabricId), code: fab.code || l.code || '', from: { fabricId: Number(from.fabricId), code: from.code || '' }, at: slipNow(), lineId: j && j.lineId ? Number(j.lineId) : (l.lineId || null) };
+      if (l.sheetSaved.lineId) l.lineId = l.sheetSaved.lineId;        // after a FUSS draft was applied the register gives the new line id
+      out.saved.push(l);
+      _fabInvCache = { at: 0, data: null };                              // the next slip of this SKU reads the new barcode at once
+      logOrderEvent(line, 'fabric', 'Barcode saved to FUSS for SKU ' + slipSheetSku(s) + ' via Telegram slip: ' + l.part + ' ' + slipRoll(from) + ' → ' + slipRoll(l.sheetSaved) + ' ' + [l.name, l.colour].filter(Boolean).join(' ') + (l.skipped ? ' (line skipped on this order)' : ''), who);
+    } catch (e) {
+      const old = /unknown|not found|HTTP 404/i.test(e.message) ? ' (the register needs update 53: skus/set_line)' : '';
+      // the register adds a line when it cannot find the one asked for (and then wants a part) - for a slip that means the sheet changed
+      const msg = /Choose which part to add/i.test(e.message) ? 'that line is no longer on the SKU sheet in FUSS (the sheet changed after the slip was posted) - post the slip again.' : e.message + old;
+      out.failed.push({ l, error: msg });
+      break;                                                             // stop at the first failure: nothing is deducted or assigned
+    }
+    await slipSave(s);                                                   // each saved line is remembered before the next call
+  }
+  return out;
+}
+// Confirm: claim the session (double-tap safe), re-check the line + master, save changed barcodes to the SKU sheet (FUSS),
+// deduct in the register, then assign in the tracker. If the register deducted but the tracker failed, the session stays
+// open for a retry of the tracker part only.
 async function slipExecute(s, ans) {
   const prev = s.status;
   s.status = 'executing'; SLIP_SESS.set(s.id, s);
@@ -1472,13 +1575,26 @@ async function slipExecute(s, ans) {
     const blocked = masterBlockReason(rec);   // same rule as the tracker's Master column - checked BEFORE any metres leave the register
     if (blocked && !s.regDone) { s.status = 'editing'; s.notice = '❌ <b>Nothing was deducted and no master was assigned.</b> ' + tgEsc(blocked); await slipShowPrompt(s); await slipSave(s); return; }
   } catch (e) { s.status = 'confirming'; s.notice = '⚠️ Could not read the tracker: ' + tgEsc(e.message) + ' - try again.' + (prev !== 'confirming' ? ' (nothing was deducted by this tap)' : ''); await slipShow(s, slipSummaryText(s), slipSummaryKeyboard(s)); await slipSave(s); return; }
+  // Release 113: changed barcodes go to the SKU sheet in FUSS now - after the checks, BEFORE any metres leave. Lines already
+  // saved in an earlier attempt are not sent again. On a failure nothing is deducted or assigned; the sheet keeps what was saved.
+  if (slipSheetChanges(s).save.length) {
+    const sv = await slipSheetSave(s, rec);
+    if (sv.failed.length) {
+      const f = sv.failed[0];
+      s.status = 'confirming';
+      s.notice = '❌ <b>Could not save the barcode to FUSS</b> for line ' + f.l.n + ' (' + slipSheetLine(f.l) + '): ' + tgEsc(f.error) + '\n' +
+        (s.regDone ? 'The master was NOT assigned.' : 'Nothing was deducted and no master was assigned.') + (sv.saved.length ? ' The line(s) saved before it stay saved.' : '') + ' Tap Confirm to try again, or go ⬅️ Back to change the barcode.';
+      await slipShow(s, slipSummaryText(s), slipSummaryKeyboard(s)); await slipSave(s); return;
+    }
+  }
   const ded = s.lines.filter(slipDeductible);
   if (ded.length && !s.regDone) {
     const reg = await slipRegIssue(s, ded);
     if (reg.alreadyIssued) {
       s.status = 'issued_wait'; s.regResult = reg;
       const lines = (reg.lines || []).map(l => '• ' + (l.code ? '<code>' + tgEsc(l.code) + '</code> · ' : '') + 'QR ' + (l.fabricId || l.qrCode) + ' ' + tgEsc([l.name, l.colour].filter(Boolean).join(' ')) + ' — ' + slipQty(l.qty) + ' ' + tgEsc(l.unit || 'm') + (l.issuedAt ? ' (' + tgEsc(String(l.issuedAt).slice(0, 16)) + ')' : '')).join('\n');
-      await slipShow(s, slipHeader(s) + '\n⚠️ <b>The Fabric register already took the metres out for this order line earlier:</b>\n' + (lines || '(no detail)') + '\n\n<b>Nothing was deducted again.</b> Give the line to Master ' + tgEsc(s.master) + ' anyway?',
+      const done = slipSheetDone(s);   // Release 113: the sheet correction was done before the deduction was tried
+      await slipShow(s, slipHeader(s) + '\n⚠️ <b>The Fabric register already took the metres out for this order line earlier:</b>\n' + (lines || '(no detail)') + '\n\n<b>Nothing was deducted again.</b>' + (done ? '\n' + done : '') + ' Give the line to Master ' + tgEsc(s.master) + ' anyway?',
         [[{ text: '👷 Assign master anyway (no deduction)', callback_data: slipCb(s.id, 'am') }], [{ text: '⬅️ Back', callback_data: slipCb(s.id, 'bk') }, { text: '❌ Cancel', callback_data: slipCb(s.id, 'c') }]]);
       await slipSave(s); return;
     }
@@ -2117,12 +2233,13 @@ function describeAction(action, p, result) {
     case 'embAssignWorker': return ['embroidery', `Hand embroidery — assigned to ${result.person}`];
     case 'embAdminReceive': return ['embroidery', `Machine embroidery — admin received it back from ${result.person || 'Abdullah'}${embTookText(result.value)}`];
     case 'embMasterReceive': return ['embroidery', `${result.kind === 'mach' ? 'Machine' : 'Hand'} embroidery — master received the item${result.person ? ' from ' + result.person : ''}${embTookText(result.value)}`];
-    case 'embReceive': return result.already ? null : ['embroidery', `${kindWord} — received at the embroidery desk`];
-    case 'embStart': return result.already ? null : ['embroidery', `${kindWord}${result.person ? ' (' + result.person + ')' : ''} — work started`];
-    case 'embPause': return ['embroidery', `${kindWord}${result.person ? ' (' + result.person + ')' : ''} — paused (${p.reason})`];
-    case 'embResume': return result.already ? null : ['embroidery', `${kindWord}${result.person ? ' (' + result.person + ')' : ''} — resumed`];
-    case 'embFinish': return ['embroidery', `${kindWord}${result.person ? ' (' + result.person + ')' : ''} — finished${result.backTo ? ' — back with ' + result.backTo : result.readyFor ? ' — ready for ' + result.readyFor : ''}`];
-    case 'embReturn': return ['embroidery', `${kindWord} — returned, needs to be picked up again`];
+    // Release 114: the (corrected) person is named on every machine-desk step; embFixText adds "name corrected from X to Y" only when it changed
+    case 'embReceive': return result.already ? null : ['embroidery', `${kindWord}${p.kind === 'mach' && result.person ? ' (' + result.person + ')' : ''} — received at the embroidery desk${embFixText(result)}`];
+    case 'embStart': return result.already ? null : ['embroidery', `${kindWord}${result.person ? ' (' + result.person + ')' : ''} — work started${embFixText(result)}`];
+    case 'embPause': return ['embroidery', `${kindWord}${result.person ? ' (' + result.person + ')' : ''} — paused (${p.reason})${embFixText(result)}`];
+    case 'embResume': return result.already ? null : ['embroidery', `${kindWord}${result.person ? ' (' + result.person + ')' : ''} — resumed${embFixText(result)}`];
+    case 'embFinish': return ['embroidery', `${kindWord}${result.person ? ' (' + result.person + ')' : ''} — finished${result.backTo ? ' — back with ' + result.backTo : result.readyFor ? ' — ready for ' + result.readyFor : ''}${embFixText(result)}`];
+    case 'embReturn': return ['embroidery', `${kindWord}${p.kind === 'mach' && result.person ? ' (' + result.person + ')' : ''} — returned, needs to be picked up again${embFixText(result)}`];
     case 'masterStart': return result.already ? null : ['cutting', `Cutting started — Master ${result.master || ''}`];
     case 'masterPause': return ['cutting', result.sentToHand ? `Cutting paused — Master ${result.master || ''} sent it to hand embroidery (timer paused)` : `Cutting paused — Master ${result.master || ''} (${result.reason || 'no reason'})`];
     case 'masterResume': return result.already ? null : ['cutting', `Cutting resumed — Master ${result.master || ''}`];
@@ -3243,7 +3360,12 @@ async function doUpdateMachEmb(params) {
     return { success: false, error: 'Invalid machine embroidery value format.' };
   }
 
-  const patch = { machine_emb: value, mach_emb_person: value.startsWith('RED|') ? ((params.person || '').toString() || null) : null };
+  // Release 114: the legacy "send out" (RED|) was the one route that stored ANY name as the machine-embroidery person.
+  // Only Abdullah / Asif (or nobody) can be stored now - same rule and message as setEmbPerson. The tracker's own
+  // callers (Edit Order, skip / un-skip, QC) never pass a person, so nothing changes for them.
+  const pArg = value.startsWith('RED|') ? embPersonArg(params.person) : { person: null };
+  if (pArg.error) return { success: false, error: pArg.error };
+  const patch = { machine_emb: value, mach_emb_person: pArg.person };
   let match = null;
 
   if (value.startsWith('RED|')) {
@@ -3604,6 +3726,65 @@ function embKindFor(params) {
   if (role === 'machemb' && kind !== 'mach') return { error: 'Machine embroidery desk can only work on machine embroidery.' };
   return { kind };
 }
+// ---- Release 114: machine embroidery person correction (pure decisions) ----
+// Zeeshan (2026-12-16): a piece Abdullah had received and was working on showed "Wasim · working". Every screen shows the
+// stored orders.mach_emb_person, so a wrong / blank / legacy name stored there stayed on the piece - and the desk could not
+// even touch it ("assigned to Wasim, not you"). Rule now: the machine-embroidery desk that receives / starts / pauses /
+// resumes / finishes / returns a piece is the person on it. Abdullah or Asif correct a wrong, blank or legacy name to
+// themselves (same update as the state change); they are still blocked on each other's pieces. Admin / fulfillment acting
+// for the desk only fill in a wrong / blank name with Abdullah when the piece is in Abdullah's flow (TRANSIT / NEED / RED,
+// no tailor) and never override a stored Abdullah / Asif. Hand embroidery is untouched.
+// The caller's name is matched like the frontend's isAbdullah(): trimmed, case-insensitive.
+function embMachPersonOf(name) {
+  const n = (name || '').toString().trim().toLowerCase();
+  for (let i = 0; i < MACH_PEOPLE.length; i++) if (MACH_PEOPLE[i].toLowerCase() === n) return MACH_PEOPLE[i];
+  return '';
+}
+// -> { person, blocked, corrected, was }: the person the piece must show after this action, the refusal text ('' = allowed),
+//    whether the stored name changes, and what it was (for the timeline).
+function embPersonFix(kind, storedPerson, callerRole, callerName, curCode, hasTailor) {
+  const stored = (storedPerson == null ? '' : storedPerson).toString().trim();
+  const out = { person: stored, blocked: '', corrected: false, was: stored };
+  if (kind !== 'mach') return out;
+  const role = (callerRole || '').toString(), nm = (callerName || '').toString();
+  const storedOk = MACH_PEOPLE.indexOf(stored) !== -1;   // a real machine-embroidery person is stored (exact spelling)
+  if (role === 'machemb') {
+    const me = embMachPersonOf(nm);
+    if (!me) {
+      // a machine-desk login that is not Abdullah / Asif: the old rule, unchanged
+      if (nm && stored !== nm) out.blocked = stored ? 'This order is assigned to ' + stored + ', not you.' : 'This order has not been assigned to anyone yet.';
+      return out;
+    }
+    if (storedOk) { if (stored !== me) out.blocked = 'This order is assigned to ' + stored + ', not you.'; return out; }
+    out.person = me; out.corrected = true;   // wrong / blank / legacy / mis-cased name -> the desk that is actually doing it
+    return out;
+  }
+  if ((role === 'admin' || role === 'fulfillment') && !storedOk && ['TRANSIT', 'NEED', 'RED'].indexOf((curCode || '').toString()) !== -1 && !hasTailor) {
+    out.person = 'Abdullah'; out.corrected = true;   // admin receives for Abdullah (driver flow / piece already at his desk)
+  }
+  return out;
+}
+// The person given to updateMachEmb's legacy "send out" (RED|) - the only route left that stored any name at all.
+// '' / null stay allowed (= not chosen yet); anything else must be Abdullah or Asif, same rule as setEmbPerson.
+function embPersonArg(person) {
+  const p = (person == null ? '' : person).toString().trim();
+  if (!p) return { person: null };
+  if (MACH_PEOPLE.indexOf(p) === -1) return { error: 'Choose Abdullah or Asif.' };
+  return { person: p };
+}
+// Timeline wording when a name was corrected (nothing is added when nothing changed).
+function embFixText(result) {
+  if (!result || !result.corrected) return '';
+  return result.was ? ` · name corrected from ${result.was} to ${result.person}` : ` · nobody was chosen, now ${result.person}`;
+}
+// Every desk action returns the (corrected) person + what changed, so the timeline and the screen show it.
+function embFixResult(ctx, out) {
+  out.person = ctx.person;
+  if (ctx.fix && ctx.fix.corrected) { out.corrected = true; out.was = ctx.fix.was; }
+  return out;
+}
+// ---- end Release 114 pure decisions ----
+
 async function loadEmbOrder(params) {
   const row = parseRow(params);
   if (!row) return { error: 'Invalid row.' };
@@ -3613,10 +3794,14 @@ async function loadEmbOrder(params) {
   const rows = await sbFetch('GET', `orders?id=eq.${row - 2}&select=id,order_no,sku,master,tailor,is_done,mach_emb_person,hand_emb_person,${col}&limit=1`);
   const rec = rows && rows[0];
   if (!rec) return { error: 'Order not found.' };
-  const person = k.kind === 'mach' ? rec.mach_emb_person : rec.hand_emb_person;
+  let person = k.kind === 'mach' ? rec.mach_emb_person : rec.hand_emb_person;
   // Each embroidery person only touches the orders assigned to them.
   const role = (params.role || '').toString(), nm = (params.authenticatedName || '').toString();
-  if (nm && role === 'machemb' && person !== nm) return { error: person ? 'This order is assigned to ' + person + ', not you.' : 'This order has not been assigned to anyone yet.' };
+  // Release 114: machine desk - Abdullah / Asif may take a piece stored under a wrong / blank name (it becomes theirs when
+  // the action is saved, see saveEmb); each is still blocked on the other's pieces. Replaces the plain name check.
+  const fix = embPersonFix(k.kind, person, role, nm, parseEmbValue(rec[col]).code, !!rec.tailor);
+  if (fix.blocked) return { error: fix.blocked };
+  if (k.kind === 'mach') person = fix.person;
   if (nm && role === 'handemb') {
     const workers = await getActiveStaffNames('handembworker');
     if (workers.indexOf(nm) !== -1 && person !== nm) return { error: person ? 'This order is assigned to ' + person + ', not you.' : 'This order has not been assigned to a person yet.' };
@@ -3629,10 +3814,13 @@ async function loadEmbOrder(params) {
     if (['RCVD', 'WORK', 'PAUSE', 'DONE', 'GREEN'].indexOf(hc) !== -1) return { error: 'This order is split between several people — use the parts list (each person starts and finishes their own part).' };
     await deleteHandParts(row - 2);
   }
-  return { rec, col, kind: k.kind, id: row - 2, person: person || '', cur: parseEmbValue(rec[col]) };
+  return { rec, col, kind: k.kind, id: row - 2, person: person || '', cur: parseEmbValue(rec[col]), fix };
 }
 async function saveEmb(ctx, value) {
-  await sbUpdate('orders', ctx.id, { [ctx.col]: value });
+  const patch = { [ctx.col]: value };
+  // Release 114: a corrected machine-embroidery person is written in the SAME update as the state change
+  if (ctx.kind === 'mach' && ctx.fix && ctx.fix.corrected) patch.mach_emb_person = ctx.person;
+  await sbUpdate('orders', ctx.id, patch);
 }
 const embKindWord = kind => (kind === 'mach' ? 'machine' : 'hand');
 
@@ -3816,10 +4004,10 @@ async function doEmbReceive(params) {
       return { success: false, error: ctx.person === 'Asif' && ['NEED', 'RED'].indexOf(ctx.cur.code) !== -1 ? 'Waiting for the master or tailor to hand this to Asif first.' : ctx.person === 'Abdullah' && ['NEED', 'RED'].indexOf(ctx.cur.code) !== -1 ? 'The driver has not brought this to you yet — the driver scans it first.' : 'This order is not waiting to be received.' };
     }
     const mv = 'RCVD|' + embStampNow();
-    await saveEmb(ctx, mv);
+    await saveEmb(ctx, mv);   // Release 114: also stores the corrected person (ctx.fix)
     if (ctx.person === 'Abdullah' && ctx.cur.code !== 'TRANSIT' && !isAdminCaller) { try { logOrderEvent({ orderId: ctx.rec.id, orderNo: ctx.rec.order_no, sku: ctx.rec.sku }, 'embroidery', 'Abdullah received it directly — the driver did not scan the pickup', 'Abdullah'); } catch (e) {} }
     pushShopifyUpdate(ctx.rec.order_no, 'machine embroidery — received by ' + ctx.person);
-    return { success: true, value: mv, person: ctx.person };
+    return embFixResult(ctx, { success: true, value: mv });
   }
   // Hand embroidery: Akil can receive as soon as the admin marked it needed (no waiting for the master to press a button).
   if (['NEED', 'RED', 'READY'].indexOf(ctx.cur.code) === -1) return { success: false, error: 'This order is not waiting to be received for hand embroidery.' };
@@ -3855,9 +4043,9 @@ async function doEmbStart(params) {
     if (!ctx.person) return { success: false, error: 'Assign a person to this order before starting.' };
   }
   const value = `WORK|${embStampNow()}|0|${Date.now()}`;
-  await saveEmb(ctx, value);
+  await saveEmb(ctx, value);   // Release 114: also stores the corrected person (ctx.fix)
   pushShopifyUpdate(ctx.rec.order_no, `${embKindWord(ctx.kind)} embroidery — working${ctx.person ? ' (' + ctx.person + ')' : ''}`);
-  return { success: true, value, person: ctx.person };
+  return embFixResult(ctx, { success: true, value });
 }
 
 async function doEmbPause(params) {
@@ -3870,8 +4058,8 @@ async function doEmbPause(params) {
   if (ctx.cur.code !== 'WORK') return { success: false, error: 'Nothing is running to pause.' };
   const accum = ctx.cur.accumMs + (ctx.cur.runSince ? Date.now() - ctx.cur.runSince : 0);
   const value = `PAUSE|${embStampNow()}|${Math.round(accum)}|${reason}`;
-  await saveEmb(ctx, value);
-  return { success: true, value, person: ctx.person };
+  await saveEmb(ctx, value);   // Release 114: also stores the corrected person (ctx.fix)
+  return embFixResult(ctx, { success: true, value });
 }
 
 async function doEmbResume(params) {
@@ -3880,8 +4068,8 @@ async function doEmbResume(params) {
   if (ctx.cur.code === 'WORK') return { success: true, already: true, person: ctx.person };
   if (ctx.cur.code !== 'PAUSE') return { success: false, error: 'This order is not paused.' };
   const value = `WORK|${embStampNow()}|${ctx.cur.accumMs}|${Date.now()}`;
-  await saveEmb(ctx, value);
-  return { success: true, value, person: ctx.person };
+  await saveEmb(ctx, value);   // Release 114: also stores the corrected person (ctx.fix)
+  return embFixResult(ctx, { success: true, value });
 }
 
 async function doEmbFinish(params) {
@@ -3892,9 +4080,9 @@ async function doEmbFinish(params) {
   }
   const total = ctx.cur.accumMs + (ctx.cur.code === 'WORK' && ctx.cur.runSince ? Date.now() - ctx.cur.runSince : 0);
   const value = `DONE|${embStampNow()}|${Math.round(total)}`;
-  await saveEmb(ctx, value);
+  await saveEmb(ctx, value);   // Release 114: also stores the corrected person (ctx.fix)
   pushShopifyUpdate(ctx.rec.order_no, `${embKindWord(ctx.kind)} embroidery — done ✅`);
-  const out = { success: true, value, person: ctx.person };
+  const out = embFixResult(ctx, { success: true, value });
   if (ctx.kind === 'mach' && ctx.person === 'Asif') out.backTo = ctx.rec.tailor ? 'tailor ' + ctx.rec.tailor : 'master' + (ctx.rec.master ? ' ' + ctx.rec.master : '');
   else if (ctx.kind === 'mach') out.readyFor = 'admin to receive';
   else out.readyFor = 'master' + (ctx.rec.master ? ' ' + ctx.rec.master : '');
@@ -3913,8 +4101,8 @@ async function doEmbReturn(params) {
   if (ctx.kind === 'mach') value = (ctx.person === 'Asif' ? 'SENT|' : 'NEED|') + embStampNow();
   else value = 'READY|' + embStampNow();
   if (ctx.kind === 'hand') { await deleteHandParts(ctx.id); await sbUpdate('orders', ctx.id, { hand_emb: value, hand_emb_person: null }); }
-  else await saveEmb(ctx, value);
-  return { success: true, value, person: ctx.person };
+  else await saveEmb(ctx, value);   // Release 114: the piece goes back under the desk that returned it, never under the wrong name again
+  return embFixResult(ctx, { success: true, value });
 }
 
 
@@ -7084,5 +7272,7 @@ if (require.main === module) {
 } else {
   module.exports = { tgParseSku, slipParseQr, slipParseText, slipCb, slipParseCb, slipApplyEdit, slipCanTouch, slipLineState, slipBase, slipSkuMatch, slipDeductible,
     slipPromptText, slipPromptKeyboard, slipBarcodeText, slipBarcodeKeyboard, slipMasterText, slipMasterKeyboard, slipSummaryText, slipSummaryKeyboard, slipReceiptText,
-    slipDecodeImage, slipShrink, tgEsc, tgPlain, SLIP_TTL_MS };
+    slipSheetSku, slipSheetRef, slipSheetHas, slipSheetNeeds, slipSheetChanges, slipSheetPayload, slipSheetPlan, slipSheetDone,   // Release 113
+    slipDecodeImage, slipShrink, tgEsc, tgPlain, SLIP_TTL_MS,
+    MACH_PEOPLE, embMachPersonOf, embPersonFix, embPersonArg, embFixText, embFixResult };   // Release 114 (automations/automation8-tests)
 }
