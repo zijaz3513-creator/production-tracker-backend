@@ -2437,6 +2437,11 @@ async function routeActionInner(action, params) {
     case 'atelierSetSettings': return doAtelierSetSettings(params);
     case 'atelierSetPin': return doAtelierSetPin(params);
     case 'atelierListPins': return doAtelierListPins();
+    // Release 116: daily QC report (Automation #10) — admin only, same bypass as the settings actions above
+    case 'qcReportGetSettings': return doQcReportGetSettings();
+    case 'qcReportSetSettings': return doQcReportSetSettings(params);
+    case 'qcReportPreview': return doQcReportPreview(params);
+    case 'qcReportRunNow': return doQcReportRunNow(params);
     default: return { success: false, error: 'Unknown action: ' + action };
   }
 }
@@ -6324,6 +6329,391 @@ async function doAtelierGetWorkingTimeConfig() {
 }
 
 // ============================================================
+// Release 116 (Automation #10): Daily Tailor → QC → Shopify report, saved as an HTML draft in Gmail.
+// Zeeshan (2026-12-16): once a day, record what the tailors pushed to QC the previous Kuwait day, how many of those
+// passed QC / were rejected / are still waiting in QC, and how many of the passed pieces are already fulfilled in the
+// shop. The report is saved as a Gmail DRAFT (never sent) in the mailbox connected on Render; the draft's To address and
+// the run time (HH:MM, Asia/Kuwait) are changed in Atelier Settings → "📧 Daily QC Report". Admin only.
+//   Storage: qc_report_settings (one row, id=1) + qc_report_runs (one row per attempt) — automation10-tests/qc-report-tables.sql
+//   Gmail:   GMAIL_CLIENT_ID / GMAIL_CLIENT_SECRET / GMAIL_REFRESH_TOKEN (+ optional GMAIL_FROM) on Render only — never in
+//            the database, never sent to the browser (the UI only learns "connected / not connected").
+// The pure helpers between the two markers below have no network access; automations/automation10-tests runs them.
+// ============================================================
+// ---- Release 116: QC report pure helpers (no network) ----
+const QC_KW_OFFSET_MS = 3 * 3600000;   // Kuwait = UTC+3, no DST (same +3h pattern as doAtelierPiecePay)
+const QC_DEFAULT_RUN_TIME = '09:15';
+const QC_RUN_LATE_MIN = 5;             // a tick that lands up to 5 minutes after the run time still runs (the run row keeps it to once a day)
+const qcIsDate = d => /^\d{4}-\d{2}-\d{2}$/.test(String(d || '')) && !isNaN(Date.parse(d + 'T00:00:00Z'));
+const qcValidTime = t => /^([01]\d|2[0-3]):[0-5]\d$/.test(String(t || ''));
+const qcValidEmail = e => { const s = String(e || '').trim(); return s.length <= 200 && /^[^\s@,;<>()]+@[^\s@,;<>()]+\.[^\s@,;<>()]{2,}$/.test(s); };
+const qcNormSku = s => String(s || '').trim().toUpperCase();
+const qcEsc = v => String(v == null ? '' : v).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+// Kuwait calendar date + HH:MM for a moment in time.
+function qcKwNow(nowMs) { const iso = new Date((nowMs == null ? Date.now() : nowMs) + QC_KW_OFFSET_MS).toISOString(); return { date: iso.slice(0, 10), hhmm: iso.slice(11, 16) }; }
+function qcPrevDay(date) { return new Date(Date.parse(date + 'T00:00:00Z') - 86400000).toISOString().slice(0, 10); }
+// The report day as a UTC window: [date 00:00 +03, next day 00:00 +03)
+function qcDayWindow(date) { const a = new Date(date + 'T00:00:00+03:00').getTime(); return { fromIso: new Date(a).toISOString(), toIso: new Date(a + 86400000).toISOString() }; }
+const qcMinOfDay = hhmm => { const m = /^(\d{2}):(\d{2})$/.exec(String(hhmm || '')); return m ? Number(m[1]) * 60 + Number(m[2]) : -1; };
+// Should the scheduler run now? settings = { enabled, run_time }; doneDates = report dates that already have a scheduled run row.
+function qcTickDecision(settings, nowMs, doneDates) {
+  const s = settings || {};
+  if (!s.enabled) return { run: false, why: 'disabled' };
+  const kw = qcKwNow(nowMs), reportDate = qcPrevDay(kw.date);
+  const want = qcMinOfDay(s.run_time || QC_DEFAULT_RUN_TIME), now = qcMinOfDay(kw.hhmm);
+  if (want < 0) return { run: false, why: 'bad run time', reportDate };
+  if (now < want || now >= want + QC_RUN_LATE_MIN) return { run: false, why: now < want ? 'not yet' : 'window passed', reportDate };
+  const done = Array.isArray(doneDates) ? doneDates : (doneDates ? Array.from(doneDates) : []);
+  if (done.indexOf(reportDate) !== -1) return { run: false, why: 'already ran', reportDate };
+  return { run: true, why: 'due', reportDate };
+}
+const qcSubject = (date, recreated) => 'Daily QC report — ' + date + (recreated ? ' (recreated)' : '');
+const qcIsSample = j => String((j && j.order_no) || '').startsWith('SAMPLE-');
+const qcKwStamp = iso => { if (!iso) return ''; const d = new Date(iso); if (isNaN(d)) return ''; const s = new Date(d.getTime() + QC_KW_OFFSET_MS).toISOString(); return s.slice(0, 10) + ' ' + s.slice(11, 16); };
+const qcKwDate = iso => qcKwStamp(iso).slice(0, 10);
+// One job row → the shape the report uses
+function qcJobLine(j) {
+  return { id: j.id, tailor: String(j.tailor || '').trim() || '(no tailor)', orderNo: String(j.order_no || '').trim(), sku: String(j.sku || '').trim(), qty: Math.max(1, Number(j.qty) || 1),
+    garmentType: j.garment_type || '', model: j.model || '', status: j.status, startAt: j.start_at || null, endAt: j.end_at || null,
+    approvedAt: j.approved_at || null, approvedBy: j.approved_by || '', reworkAt: j.rework_at || null, reason: j.reject_reason || '', rejectedBy: j.rejected_by || '', fabricIssueType: j.fabric_issue_type || '' };
+}
+// Cohort → counts (pieces = sum of qty, lines = rows) overall, by tailor and by reject reason. Samples are left out.
+function qcBucketJobs(rows) {
+  const cnt = () => ({ pieces: 0, lines: 0 });
+  const add = (c, l) => { c.pieces += l.qty; c.lines += 1; };
+  const out = { pushed: cnt(), passed: cnt(), rejected: cnt(), waiting: cnt(), samplesSkipped: 0, byTailor: {}, reasons: {}, passedList: [], rejectedList: [], waitingList: [] };
+  (rows || []).forEach(j => {
+    if (qcIsSample(j)) { out.samplesSkipped++; return; }
+    if (['pending', 'approved', 'rework'].indexOf(j.status) === -1) return;
+    const l = qcJobLine(j);
+    const t = out.byTailor[l.tailor] || (out.byTailor[l.tailor] = { tailor: l.tailor, pushed: cnt(), passed: cnt(), rejected: cnt(), waiting: cnt() });
+    add(out.pushed, l); add(t.pushed, l);
+    if (l.status === 'approved') { add(out.passed, l); add(t.passed, l); out.passedList.push(l); }
+    else if (l.status === 'rework') { add(out.rejected, l); add(t.rejected, l); out.rejectedList.push(l); const k = l.reason || '(no reason)'; add(out.reasons[k] || (out.reasons[k] = { reason: k, pieces: 0, lines: 0 }), l); }
+    else { add(out.waiting, l); add(t.waiting, l); out.waitingList.push(l); }
+  });
+  out.byTailor = Object.values(out.byTailor).sort((a, b) => b.pushed.pieces - a.pushed.pieces || a.tailor.localeCompare(b.tailor));
+  out.reasons = Object.values(out.reasons).sort((a, b) => b.pieces - a.pieces || a.reason.localeCompare(b.reason));
+  return out;
+}
+// Match one passed line against what the shop knows about its order.
+//   shop = { store, items:[{sku, qty, left}], fulfilledBySku:{SKU: iso} } | null (order not found) | { error }
+function qcMatchFulfilment(line, shop) {
+  if (shop && shop.error) return { state: 'check_failed', label: 'could not check', store: shop.store || '', fulfilledAt: null, note: String(shop.error).slice(0, 160) };
+  if (!shop) return { state: 'not_found', label: 'could not check', store: '', fulfilledAt: null, note: 'order not found in the shop' };
+  const want = qcNormSku(line.sku);
+  const items = (shop.items || []).filter(i => qcNormSku(i.sku) === want);
+  if (!items.length) return { state: 'not_found', label: 'could not check', store: shop.store || '', fulfilledAt: null, note: 'SKU not on the shop order' };
+  const qty = items.reduce((a, i) => a + (Number(i.qty) || 0), 0), left = items.reduce((a, i) => a + (Number(i.left) || 0), 0);
+  const at = (shop.fulfilledBySku && shop.fulfilledBySku[want]) || null;
+  if (qty > 0 && left <= 0) return { state: 'fulfilled', label: 'fulfilled', store: shop.store || '', fulfilledAt: at, note: '' };
+  if (left >= qty) return { state: 'not_fulfilled', label: 'not fulfilled', store: shop.store || '', fulfilledAt: null, note: '' };
+  return { state: 'partial', label: 'partly fulfilled', store: shop.store || '', fulfilledAt: at, note: (qty - left) + ' of ' + qty + ' fulfilled' };
+}
+// Looks every unique order number up once (lookup(orderNo) → shop shape above, may throw), a few at a time, then
+// stamps each passed line. A failed or missing lookup never counts as "not fulfilled" — it lands in "could not check".
+async function qcFulfilmentCheck(passedList, lookup, concurrency) {
+  const nos = [...new Set(passedList.map(l => l.orderNo).filter(Boolean))], found = {};
+  let i = 0;
+  const worker = async () => { while (i < nos.length) { const no = nos[i++]; try { found[no] = await lookup(no); } catch (e) { found[no] = { error: e && e.message ? e.message : String(e) }; } } };
+  await Promise.all(Array.from({ length: Math.max(1, Math.min(concurrency || 3, nos.length || 1)) }, worker));
+  const counts = { fulfilled: { pieces: 0, lines: 0 }, partial: { pieces: 0, lines: 0 }, not_fulfilled: { pieces: 0, lines: 0 }, could_not_check: { pieces: 0, lines: 0 } };
+  passedList.forEach(l => {
+    const m = l.orderNo ? qcMatchFulfilment(l, found[l.orderNo]) : qcMatchFulfilment(l, null);
+    l.ful = m;
+    const k = (m.state === 'not_found' || m.state === 'check_failed') ? 'could_not_check' : m.state;
+    counts[k].pieces += l.qty; counts[k].lines += 1;
+  });
+  return { counts, ordersChecked: nos.length };
+}
+// Build the shop shape from a raw Shopify GraphQL order node (the separate fulfilment query in qcShopLookup).
+function qcShopFromGql(node, storeName) {
+  const items = ((node.lineItems && node.lineItems.edges) || []).map(e => e.node).map(li => ({ sku: li.sku || '', qty: li.currentQuantity != null ? li.currentQuantity : (li.quantity || 0), left: li.unfulfilledQuantity || 0 })).filter(i => i.qty > 0);
+  const fulfilledBySku = {};
+  (node.fulfillments || []).forEach(f => {
+    if (/CANCELLED|ERROR|FAILURE/i.test(f.status || '')) return;
+    ((f.fulfillmentLineItems && f.fulfillmentLineItems.edges) || []).forEach(e => {
+      const sku = qcNormSku(e.node && e.node.lineItem && e.node.lineItem.sku); if (!sku) return;
+      if (!fulfilledBySku[sku] || Date.parse(f.createdAt) > Date.parse(fulfilledBySku[sku])) fulfilledBySku[sku] = f.createdAt;
+    });
+  });
+  return { store: storeName || '', items, fulfilledBySku };
+}
+// Summary cards (pieces + lines)
+function qcSummary(reportDate, bucket, ful, activeList, builtAt) {
+  const c = (ful && ful.counts) || { fulfilled: { pieces: 0, lines: 0 }, partial: { pieces: 0, lines: 0 }, not_fulfilled: { pieces: 0, lines: 0 }, could_not_check: { pieces: 0, lines: 0 } };
+  return { reportDate, builtAt: builtAt || new Date().toISOString(), pushed: bucket.pushed, passed: bucket.passed, rejected: bucket.rejected, waiting: bucket.waiting,
+    fulfilled: c.fulfilled, partial: c.partial, notFulfilled: c.not_fulfilled, couldNotCheck: c.could_not_check, ordersChecked: (ful && ful.ordersChecked) || 0,
+    withTailor: { pieces: (activeList || []).reduce((a, l) => a + l.qty, 0), lines: (activeList || []).length }, tailors: bucket.byTailor.length, samplesSkipped: bucket.samplesSkipped };
+}
+const qcPl = c => (c ? c.pieces : 0) + ' pc' + (c && c.lines !== undefined ? ' / ' + c.lines + ' line' + (c.lines === 1 ? '' : 's') : '');
+// The HTML email body: inline CSS only, summary cards first, then compact tables. Every value is escaped.
+function qcReportHtml(d) {
+  const s = d.summary, e = qcEsc;
+  const th = 'style="text-align:left;padding:6px 8px;border-bottom:2px solid #ddd;font-size:12px;color:#555;white-space:nowrap"';
+  const td = 'style="padding:6px 8px;border-bottom:1px solid #eee;font-size:13px;vertical-align:top"';
+  const tdn = 'style="padding:6px 8px;border-bottom:1px solid #eee;font-size:13px;text-align:right;white-space:nowrap"';
+  const card = (label, c, color, sub) => '<td style="padding:4px"><div style="background:' + color + ';border-radius:10px;padding:12px 14px;min-width:96px"><div style="font-size:11px;color:#555;text-transform:uppercase;letter-spacing:.04em">' + e(label) + '</div><div style="font-size:26px;font-weight:700;line-height:1.1;margin-top:4px">' + c.pieces + '<span style="font-size:12px;font-weight:400;color:#666"> pc</span></div><div style="font-size:12px;color:#666">' + c.lines + ' line' + (c.lines === 1 ? '' : 's') + (sub ? ' · ' + e(sub) : '') + '</div></div></td>';
+  const table = (heads, rows, empty) => rows.length ? '<table cellpadding="0" cellspacing="0" style="border-collapse:collapse;width:100%;max-width:860px"><tr>' + heads.map(h => '<th ' + th + '>' + e(h) + '</th>').join('') + '</tr>' + rows.join('') + '</table>' : '<div style="font-size:13px;color:#777;padding:4px 0 8px">' + e(empty) + '</div>';
+  const h2 = t => '<h2 style="font-size:15px;margin:22px 0 8px;color:#222">' + e(t) + '</h2>';
+  const fulCell = f => { if (!f) return '<td ' + td + '>—</td><td ' + td + '>—</td>'; const col = f.state === 'fulfilled' ? '#1b7f3b' : f.state === 'partial' ? '#b36b00' : f.state === 'not_fulfilled' ? '#b3261e' : '#777';
+    return '<td ' + td + '><span style="color:' + col + ';font-weight:600">' + e(f.label) + '</span>' + (f.note ? '<div style="font-size:11px;color:#777">' + e(f.note) + '</div>' : '') + '</td><td ' + td + '>' + e(f.store || '—') + (f.fulfilledAt ? '<div style="font-size:11px;color:#777">' + e(qcKwStamp(f.fulfilledAt)) + '</div>' : '') + '</td>'; };
+  let html = '<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>' + e(d.subject) + '</title></head>' +
+    '<body style="margin:0;padding:16px;background:#f6f6f6;font-family:-apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif;color:#222"><div style="max-width:900px;margin:0 auto;background:#fff;border-radius:12px;padding:20px 22px">' +
+    '<h1 style="font-size:19px;margin:0 0 2px">Daily QC report — ' + e(s.reportDate) + '</h1>' +
+    '<div style="font-size:12px;color:#777;margin-bottom:14px">Pieces the tailors pushed to QC on ' + e(s.reportDate) + ' (Kuwait day) · QC and shop status as of ' + e(qcKwStamp(s.builtAt)) + ' Kuwait' + (s.samplesSkipped ? ' · ' + s.samplesSkipped + ' sample job' + (s.samplesSkipped === 1 ? '' : 's') + ' left out' : '') + '</div>' +
+    '<table cellpadding="0" cellspacing="0" style="border-collapse:collapse"><tr>' + card('Pushed to QC', s.pushed, '#eef2ff') + card('Passed QC', s.passed, '#e7f6ec') + card('QC rejected', s.rejected, '#fdebe9') + card('Waiting in QC', s.waiting, '#fff4e0') + card('Fulfilled in shop', s.fulfilled, '#e3f4ea', 'of passed') + '</tr></table>' +
+    '<div style="font-size:12px;color:#555;margin:6px 4px 0">Of the passed pieces: <b>' + s.fulfilled.pieces + '</b> fulfilled · <b>' + s.partial.pieces + '</b> partly · <b>' + s.notFulfilled.pieces + '</b> not fulfilled yet · <b>' + s.couldNotCheck.pieces + '</b> could not be checked (' + s.ordersChecked + ' shop order' + (s.ordersChecked === 1 ? '' : 's') + ' looked up).</div>';
+  html += h2('By tailor') + table(['Tailor', 'Pushed', 'Passed', 'Rejected', 'Waiting'], d.byTailor.map(t => '<tr><td ' + td + '>' + e(t.tailor) + '</td><td ' + tdn + '>' + e(qcPl(t.pushed)) + '</td><td ' + tdn + '>' + e(qcPl(t.passed)) + '</td><td ' + tdn + '>' + e(qcPl(t.rejected)) + '</td><td ' + tdn + '>' + e(qcPl(t.waiting)) + '</td></tr>'), 'Nothing was pushed to QC that day.');
+  html += h2('Passed QC — shop fulfilment') + table(['Order', 'SKU', 'Tailor', 'Qty', 'Approved', 'Shop status', 'Store / date'], d.passedList.map(l => '<tr><td ' + td + '>' + e(l.orderNo) + '</td><td ' + td + '>' + e(l.sku) + '</td><td ' + td + '>' + e(l.tailor) + '</td><td ' + tdn + '>' + l.qty + '</td><td ' + td + '>' + e(qcKwStamp(l.approvedAt)) + (l.approvedBy ? '<div style="font-size:11px;color:#777">by ' + e(l.approvedBy) + '</div>' : '') + '</td>' + fulCell(l.ful) + '</tr>'), 'No piece from that day has passed QC yet.');
+  html += h2('QC rejected') + (d.reasons.length ? '<div style="font-size:12px;color:#555;margin-bottom:6px">' + d.reasons.map(r => e(r.reason) + ': <b>' + r.pieces + '</b>').join(' · ') + '</div>' : '') + table(['Order', 'SKU', 'Tailor', 'Qty', 'Reason', 'Rejected'], d.rejectedList.map(l => '<tr><td ' + td + '>' + e(l.orderNo) + '</td><td ' + td + '>' + e(l.sku) + '</td><td ' + td + '>' + e(l.tailor) + '</td><td ' + tdn + '>' + l.qty + '</td><td ' + td + '>' + e(l.reason || '—') + (l.fabricIssueType ? '<div style="font-size:11px;color:#777">' + e(l.fabricIssueType) + '</div>' : '') + '</td><td ' + td + '>' + e(qcKwStamp(l.reworkAt)) + (l.rejectedBy ? '<div style="font-size:11px;color:#777">by ' + e(l.rejectedBy) + '</div>' : '') + '</td></tr>'), 'No rejections.');
+  html += h2('Still waiting in QC') + table(['Order', 'SKU', 'Tailor', 'Qty', 'Pushed to QC'], d.waitingList.map(l => '<tr><td ' + td + '>' + e(l.orderNo) + '</td><td ' + td + '>' + e(l.sku) + '</td><td ' + td + '>' + e(l.tailor) + '</td><td ' + tdn + '>' + l.qty + '</td><td ' + td + '>' + e(qcKwStamp(l.endAt)) + '</td></tr>'), 'Nothing from that day is waiting in QC.');
+  html += h2('With tailors now, not yet pushed to QC') + '<div style="font-size:12px;color:#777;margin-bottom:6px">Snapshot at ' + e(qcKwStamp(s.builtAt)) + ' Kuwait — ' + e(qcPl(s.withTailor)) + '</div>' + table(['Tailor', 'Order', 'SKU', 'Qty', 'Started'], d.activeList.map(l => '<tr><td ' + td + '>' + e(l.tailor) + '</td><td ' + td + '>' + e(l.orderNo) + '</td><td ' + td + '>' + e(l.sku) + '</td><td ' + tdn + '>' + l.qty + '</td><td ' + td + '>' + e(qcKwStamp(l.startAt)) + '</td></tr>'), 'No job is open with a tailor right now.');
+  html += '<div style="font-size:11px;color:#999;margin-top:22px">Production Tracker · automatic daily QC report. Shop fulfilment is checked at the moment the report is built; a piece fulfilled later shows in a later report.</div></div></body></html>';
+  return html;
+}
+// Plain-text alternative (for mail clients that do not show HTML)
+function qcReportText(d) {
+  const s = d.summary, L = [];
+  L.push(d.subject, '', 'Pieces pushed to QC on ' + s.reportDate + ' (Kuwait day). Status as of ' + qcKwStamp(s.builtAt) + ' Kuwait.', '');
+  L.push('Pushed to QC:     ' + qcPl(s.pushed)); L.push('Passed QC:        ' + qcPl(s.passed)); L.push('QC rejected:      ' + qcPl(s.rejected)); L.push('Waiting in QC:    ' + qcPl(s.waiting));
+  L.push('Fulfilled (shop): ' + qcPl(s.fulfilled) + '  (partly ' + s.partial.pieces + ', not yet ' + s.notFulfilled.pieces + ', could not check ' + s.couldNotCheck.pieces + ')', '');
+  L.push('BY TAILOR'); d.byTailor.forEach(t => L.push('  ' + t.tailor + ': pushed ' + t.pushed.pieces + ', passed ' + t.passed.pieces + ', rejected ' + t.rejected.pieces + ', waiting ' + t.waiting.pieces)); if (!d.byTailor.length) L.push('  (none)'); L.push('');
+  L.push('PASSED QC — SHOP FULFILMENT'); d.passedList.forEach(l => L.push('  ' + l.orderNo + ' ' + l.sku + ' x' + l.qty + ' (' + l.tailor + ') — ' + (l.ful ? l.ful.label + (l.ful.store ? ', ' + l.ful.store : '') + (l.ful.fulfilledAt ? ', ' + qcKwStamp(l.ful.fulfilledAt) : '') + (l.ful.note ? ' [' + l.ful.note + ']' : '') : '—'))); if (!d.passedList.length) L.push('  (none)'); L.push('');
+  L.push('QC REJECTED'); d.rejectedList.forEach(l => L.push('  ' + l.orderNo + ' ' + l.sku + ' x' + l.qty + ' (' + l.tailor + ') — ' + (l.reason || '—') + (l.fabricIssueType ? ' / ' + l.fabricIssueType : '') + (l.rejectedBy ? ' by ' + l.rejectedBy : ''))); if (!d.rejectedList.length) L.push('  (none)'); L.push('');
+  L.push('STILL WAITING IN QC'); d.waitingList.forEach(l => L.push('  ' + l.orderNo + ' ' + l.sku + ' x' + l.qty + ' (' + l.tailor + ') — pushed ' + qcKwStamp(l.endAt))); if (!d.waitingList.length) L.push('  (none)'); L.push('');
+  L.push('WITH TAILORS NOW, NOT YET PUSHED TO QC (' + qcPl(s.withTailor) + ')'); d.activeList.forEach(l => L.push('  ' + l.tailor + ': ' + l.orderNo + ' ' + l.sku + ' x' + l.qty + ' — started ' + qcKwStamp(l.startAt))); if (!d.activeList.length) L.push('  (none)');
+  return L.join('\n');
+}
+// ---- Gmail draft: RFC 822 message, base64url, and the adapter (fetch is injected so tests can fake it) ----
+const qcB64Url = s => Buffer.from(s, 'utf8').toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+const qcB64Lines = s => Buffer.from(s, 'utf8').toString('base64').replace(/(.{76})/g, '$1\r\n');
+const qcHdrWord = s => /^[\x20-\x7e]*$/.test(s) ? s : '=?UTF-8?B?' + Buffer.from(s, 'utf8').toString('base64') + '?=';
+const qcHdrSafe = s => String(s || '').replace(/[\r\n]+/g, ' ').trim();
+function qcMimeMessage(m) {
+  const b = 'qcr_' + crypto.randomBytes(8).toString('hex');
+  const head = [];
+  if (m.from) head.push('From: ' + qcHdrSafe(m.from));
+  head.push('To: ' + qcHdrSafe(m.to), 'Subject: ' + qcHdrWord(qcHdrSafe(m.subject)), 'MIME-Version: 1.0', 'Content-Type: multipart/alternative; boundary="' + b + '"');
+  return head.join('\r\n') + '\r\n\r\n' +
+    '--' + b + '\r\nContent-Type: text/plain; charset="UTF-8"\r\nContent-Transfer-Encoding: base64\r\n\r\n' + qcB64Lines(m.text || '') + '\r\n' +
+    '--' + b + '\r\nContent-Type: text/html; charset="UTF-8"\r\nContent-Transfer-Encoding: base64\r\n\r\n' + qcB64Lines(m.html || '') + '\r\n' +
+    '--' + b + '--\r\n';
+}
+// env = { GMAIL_CLIENT_ID, GMAIL_CLIENT_SECRET, GMAIL_REFRESH_TOKEN, GMAIL_FROM }; fetchFn = global fetch (or a test double).
+// Secrets never leave this closure: nothing here logs, returns or throws the client secret, refresh token or access token.
+function qcGmailAdapter(env, fetchFn, nowFn) {
+  const e = env || {}, now = nowFn || (() => Date.now());
+  const cid = String(e.GMAIL_CLIENT_ID || '').trim(), sec = String(e.GMAIL_CLIENT_SECRET || '').trim(), rt = String(e.GMAIL_REFRESH_TOKEN || '').trim(), from = String(e.GMAIL_FROM || '').trim();
+  const configured = !!(cid && sec && rt);
+  let cache = { token: '', exp: 0 };
+  const NOT_CONFIGURED = 'Gmail is not connected yet — add GMAIL_CLIENT_ID, GMAIL_CLIENT_SECRET and GMAIL_REFRESH_TOKEN on Render (see the setup steps in the Automation #10 report).';
+  async function token() {
+    if (cache.token && now() < cache.exp - 60000) return cache.token;
+    let r, j;
+    try {
+      r = await fetchFn('https://oauth2.googleapis.com/token', { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({ client_id: cid, client_secret: sec, refresh_token: rt, grant_type: 'refresh_token' }).toString() });
+    } catch (x) { throw new Error('Could not reach Google to connect Gmail (' + (x && x.message ? x.message : x) + ').'); }
+    const t = await r.text(); try { j = JSON.parse(t); } catch (x) { j = {}; }
+    if (!r.ok || !j.access_token) throw new Error('Gmail refused the connection (' + (j.error || 'HTTP ' + r.status) + (j.error_description ? ': ' + String(j.error_description).slice(0, 120) : '') + ') — the refresh token may be revoked or expired; connect Gmail again on Render.');
+    cache = { token: j.access_token, exp: now() + (Number(j.expires_in) || 3600) * 1000 };
+    return cache.token;
+  }
+  async function createDraft(msg) {
+    if (!configured) throw new Error(NOT_CONFIGURED);
+    if (!qcValidEmail(msg.to)) throw new Error('The draft email address is missing or not valid — set it in Atelier Settings → Daily QC Report.');
+    const raw = qcB64Url(qcMimeMessage({ to: msg.to, from: msg.from || from, subject: msg.subject, text: msg.text, html: msg.html }));
+    const tok = await token();
+    let r, j;
+    try { r = await fetchFn('https://gmail.googleapis.com/gmail/v1/users/me/drafts', { method: 'POST', headers: { Authorization: 'Bearer ' + tok, 'Content-Type': 'application/json' }, body: JSON.stringify({ message: { raw } }) }); }
+    catch (x) { throw new Error('Could not reach the Gmail API (' + (x && x.message ? x.message : x) + ').'); }
+    const t = await r.text(); try { j = JSON.parse(t); } catch (x) { j = {}; }
+    if (r.status === 401) { cache = { token: '', exp: 0 }; }
+    if (!r.ok || !j.id) throw new Error('Gmail API error (HTTP ' + r.status + '): ' + String((j.error && j.error.message) || (j.error && j.error.status) || 'no draft id returned').slice(0, 200));
+    return { id: String(j.id), messageId: String((j.message && j.message.id) || ''), threadId: String((j.message && j.message.threadId) || '') };
+  }
+  return { configured, from, createDraft, _resetToken: () => { cache = { token: '', exp: 0 }; } };
+}
+// Settings validation for qcReportSetSettings — returns { patch } or { error }
+function qcSettingsPatch(params, cur) {
+  const p = {}, c = cur || {};
+  if (params.enabled !== undefined) p.enabled = params.enabled === true || params.enabled === 'true' || params.enabled === 1 || params.enabled === '1';
+  if (params.draftEmail !== undefined) { const v = String(params.draftEmail || '').trim(); if (v && !qcValidEmail(v)) return { error: 'That email address does not look right (example: name@company.com).' }; p.draft_email = v; }
+  if (params.runTime !== undefined) { const v = String(params.runTime || '').trim(); if (!qcValidTime(v)) return { error: 'Run time must be HH:MM in 24-hour Kuwait time, e.g. 09:15.' }; p.run_time = v; }
+  const enabled = p.enabled !== undefined ? p.enabled : !!c.enabled, email = p.draft_email !== undefined ? p.draft_email : (c.draft_email || '');
+  if (enabled && !email) return { error: 'Enter the email address the draft should be addressed to before switching the daily report on.' };
+  return { patch: p };
+}
+// ---- end Release 116 pure helpers ----
+
+// ---- Release 116: storage (Supabase) — degrades to "setupNeeded" until the two tables exist ----
+const QC_SETTINGS_DEFAULT = { id: 1, enabled: false, draft_email: '', run_time: QC_DEFAULT_RUN_TIME, updated_at: null, updated_by: null };
+const qcTableMissing = e => /PGRST205|42P01|Could not find the table|relation .* does not exist|does not exist/i.test(String((e && e.message) || e || ''));
+const QC_SETUP_MSG = 'The report tables are not created yet — run automations/automation10-tests/qc-report-tables.sql in Supabase (SQL editor) once.';
+let qcSetupCheckedAt = 0, qcSetupMissing = false;
+async function qcSettingsGet() {
+  try {
+    const rows = await sbFetch('GET', 'qc_report_settings?id=eq.1&select=*&limit=1');
+    qcSetupMissing = false; qcSetupCheckedAt = Date.now();
+    return { settings: Object.assign({}, QC_SETTINGS_DEFAULT, (rows && rows[0]) || {}), setupNeeded: false };
+  } catch (e) {
+    if (qcTableMissing(e)) { qcSetupMissing = true; qcSetupCheckedAt = Date.now(); return { settings: Object.assign({}, QC_SETTINGS_DEFAULT), setupNeeded: true, error: QC_SETUP_MSG }; }
+    throw e;
+  }
+}
+async function qcSettingsSave(patch, who) {
+  const row = Object.assign({ id: 1 }, patch, { updated_at: new Date().toISOString(), updated_by: who || null });
+  try { await sbFetch('POST', 'qc_report_settings', row, { Prefer: 'resolution=merge-duplicates,return=minimal' }); }
+  catch (e) { if (qcTableMissing(e)) throw new Error(QC_SETUP_MSG); throw e; }
+}
+async function qcRunsRecent(limit) {
+  try { return (await sbFetch('GET', 'qc_report_runs?select=id,report_date,status,draft_id,summary,error,started_at,finished_at,manual&order=started_at.desc&limit=' + (limit || 5))) || []; }
+  catch (e) { if (qcTableMissing(e)) return []; throw e; }
+}
+async function qcRunsForDate(reportDate) {
+  try { return (await sbFetch('GET', 'qc_report_runs?report_date=eq.' + encodeURIComponent(reportDate) + '&select=id,report_date,status,draft_id,manual,started_at,finished_at,error&order=started_at.desc&limit=20')) || []; }
+  catch (e) { if (qcTableMissing(e)) return []; throw e; }
+}
+// Inserts the "running" row. For a scheduled run the unique index (report_date where manual=false) makes a second claim
+// for the same day fail with 409 → null, so two server instances / ticks can never create two scheduled drafts.
+async function qcRunClaim(reportDate, manual) {
+  try { return await sbInsertOne('qc_report_runs', { report_date: reportDate, status: 'running', manual: !!manual, started_at: new Date().toISOString() }); }
+  catch (e) { if (/\(409\)|23505|duplicate key/i.test(String(e && e.message))) return null; if (qcTableMissing(e)) throw new Error(QC_SETUP_MSG); throw e; }
+}
+async function qcRunFinish(id, patch) { if (!id) return; try { await sbUpdate('qc_report_runs', id, Object.assign({ finished_at: new Date().toISOString() }, patch)); } catch (e) { console.error('qc_report_runs update failed:', e.message); } }
+const qcRunSlim = r => r ? { id: r.id, reportDate: r.report_date, status: r.status, draftId: r.draft_id || '', error: r.error || '', startedAt: r.started_at, finishedAt: r.finished_at, manual: !!r.manual, summary: r.summary || null } : null;
+
+// ---- Release 116: shop lookup for the fulfilment column (separate GraphQL query; SHOP_ORDER_FIELDS is untouched) ----
+const QC_SHOP_FUL_FIELDS = `id name displayFulfillmentStatus
+  lineItems(first: 50) { edges { node { sku quantity currentQuantity unfulfilledQuantity } } }
+  fulfillments(first: 20) { status createdAt fulfillmentLineItems(first: 50) { edges { node { quantity lineItem { sku } } } } }`;
+async function qcShopLookup(orderNo) {
+  const clean = String(orderNo || '').trim().replace(/^#/, '');
+  if (!clean) return null;
+  let lastErr = null;
+  for (const st of SHOP_STORES) {
+    if (isDsh(st)) continue;
+    try {
+      const d = await shopGQL(st, `query($q: String!) { orders(first: 1, query: $q) { edges { node { ${QC_SHOP_FUL_FIELDS} } } } }`, { q: `name:${clean} OR name:#${clean}` });
+      const e = d.orders.edges[0]; if (e) return qcShopFromGql(e.node, st.name);
+    } catch (e) { lastErr = e; }
+  }
+  for (const st of SHOP_STORES) {   // Dousideh: cached order list, no per-line fulfilment date
+    if (!isDsh(st)) continue;
+    try { const o = (await shopOrders(st)).find(x => String(x.no) === clean); if (o) return { store: st.name, items: (o.items || []).map(i => ({ sku: i.sku, qty: i.qty, left: i.left })), fulfilledBySku: {} }; }
+    catch (e) { lastErr = e; }
+  }
+  if (lastErr) throw lastErr;
+  return null;
+}
+
+// ---- Release 116: the report itself ----
+async function qcLoadCohort(reportDate) {
+  const w = qcDayWindow(reportDate), all = []; let offset = 0;
+  while (true) {
+    const page = (await sbFetch('GET', `atelier_jobs?end_at=gte.${encodeURIComponent(w.fromIso)}&end_at=lt.${encodeURIComponent(w.toIso)}&status=in.(pending,approved,rework)` +
+      `&select=id,tailor,order_no,sku,qty,model,garment_type,status,start_at,end_at,approved_at,approved_by,rework_at,reject_reason,rejected_by,fabric_issue_type&order=end_at.asc&limit=1000&offset=${offset}`)) || [];
+    all.push(...page); if (page.length < 1000) break; offset += 1000;
+  }
+  return all;
+}
+async function qcLoadActive() {
+  const rows = (await sbFetch('GET', 'atelier_jobs?status=eq.active&select=id,tailor,order_no,sku,qty,garment_type,model,status,start_at&order=start_at.asc&limit=1000')) || [];
+  return rows.filter(j => !isSampleJob(j)).map(qcJobLine);
+}
+// buildQcReport(reportDate, opts) → { reportDate, subject, summary, byTailor, reasons, passedList, rejectedList, waitingList, activeList, html, text }
+async function buildQcReport(reportDate, opts) {
+  const o = opts || {};
+  const date = qcIsDate(reportDate) ? reportDate : qcPrevDay(qcKwNow().date);
+  const [rows, activeList] = await Promise.all([qcLoadCohort(date), qcLoadActive()]);
+  const bucket = qcBucketJobs(rows);
+  const ful = await qcFulfilmentCheck(bucket.passedList, SHOP_STORES.length ? qcShopLookup : async () => { throw new Error('no shop configured'); }, 3);
+  const summary = qcSummary(date, bucket, ful, activeList, new Date().toISOString());
+  const d = { reportDate: date, subject: qcSubject(date, !!o.recreated), summary, byTailor: bucket.byTailor, reasons: bucket.reasons, passedList: bucket.passedList, rejectedList: bucket.rejectedList, waitingList: bucket.waitingList, activeList };
+  d.html = qcReportHtml(d); d.text = qcReportText(d);
+  return d;
+}
+const qcGmail = qcGmailAdapter(process.env, (...a) => fetch(...a));
+
+// One attempt: claim the run row, build, create the draft, record the outcome. Returns the finished run row shape.
+async function qcRunOnce(reportDate, manual, who, recreated) {
+  const run = await qcRunClaim(reportDate, manual);
+  if (!run) return { claimed: false, reportDate };
+  try {
+    const { settings } = await qcSettingsGet();
+    if (!qcGmail.configured) throw new Error('Gmail is not connected yet — add GMAIL_CLIENT_ID, GMAIL_CLIENT_SECRET and GMAIL_REFRESH_TOKEN on Render.');
+    if (!qcValidEmail(settings.draft_email)) throw new Error('No draft email address is set — enter one in Atelier Settings → Daily QC Report.');
+    const rep = await buildQcReport(reportDate, { recreated });
+    const draft = await qcGmail.createDraft({ to: settings.draft_email, subject: rep.subject, text: rep.text, html: rep.html });
+    const summary = Object.assign({}, rep.summary, { to: settings.draft_email, subject: rep.subject });
+    await qcRunFinish(run.id, { status: 'done', draft_id: draft.id, summary, error: null });
+    console.log('QC report ' + reportDate + (manual ? ' (manual by ' + (who || '?') + ')' : ' (scheduled)') + ': draft ' + draft.id + ' saved for ' + settings.draft_email);
+    return { claimed: true, reportDate, status: 'done', draftId: draft.id, summary };
+  } catch (e) {
+    const msg = String((e && e.message) || e).slice(0, 500);
+    await qcRunFinish(run.id, { status: 'failed', error: msg });
+    console.error('QC report ' + reportDate + ' failed: ' + msg);
+    return { claimed: true, reportDate, status: 'failed', error: msg };
+  }
+}
+// Minute tick: run once a day at the configured Kuwait time (never twice for the same report date).
+let qcTickBusy = false;
+async function qcReportTick(nowMs) {
+  if (qcTickBusy) return null;
+  qcTickBusy = true;
+  try {
+    if (qcSetupMissing && Date.now() - qcSetupCheckedAt < 10 * 60000) return { why: 'setup needed' };   // do not hammer a missing table every minute
+    const { settings, setupNeeded } = await qcSettingsGet();
+    if (setupNeeded) return { why: 'setup needed' };
+    const pre = qcTickDecision(settings, nowMs, []);
+    if (!pre.run) return pre;
+    const runs = await qcRunsForDate(pre.reportDate);
+    const dec = qcTickDecision(settings, nowMs, runs.filter(r => !r.manual).map(r => r.report_date));
+    if (!dec.run) return dec;
+    return Object.assign({ why: 'ran' }, await qcRunOnce(dec.reportDate, false, 'scheduler', false));
+  } catch (e) { console.error('QC report tick:', e.message); return { why: 'error', error: e.message }; }
+  finally { qcTickBusy = false; }
+}
+const _qcTick = setInterval(() => { qcReportTick(); }, 60 * 1000);
+if (_qcTick.unref) _qcTick.unref();
+
+// ---- Release 116: admin actions ----
+async function doQcReportGetSettings() {
+  const { settings, setupNeeded } = await qcSettingsGet();
+  const runs = setupNeeded ? [] : await qcRunsRecent(8);
+  const kw = qcKwNow();
+  return { success: true, setupNeeded, setupMessage: setupNeeded ? QC_SETUP_MSG : '', gmailConfigured: qcGmail.configured, timezone: 'Asia/Kuwait', nowKuwait: kw.date + ' ' + kw.hhmm, nextReportDate: qcPrevDay(kw.date),
+    settings: { enabled: !!settings.enabled, draftEmail: settings.draft_email || '', runTime: settings.run_time || QC_DEFAULT_RUN_TIME, updatedAt: settings.updated_at || null, updatedBy: settings.updated_by || '' },
+    lastRun: qcRunSlim(runs[0]), lastScheduled: qcRunSlim(runs.find(r => !r.manual)), runs: runs.map(qcRunSlim) };
+}
+async function doQcReportSetSettings(params) {
+  const { settings, setupNeeded } = await qcSettingsGet();
+  if (setupNeeded) return { success: false, setupNeeded: true, error: QC_SETUP_MSG };
+  const v = qcSettingsPatch(params, settings);
+  if (v.error) return { success: false, error: v.error };
+  await qcSettingsSave(v.patch, (params.authenticatedName || params.role || '').toString());
+  return doQcReportGetSettings();
+}
+async function doQcReportPreview(params) {
+  const date = qcIsDate(params.date) ? params.date : qcPrevDay(qcKwNow().date);
+  const rep = await buildQcReport(date, {});
+  return { success: true, reportDate: date, subject: rep.subject, summary: rep.summary, html: rep.html, text: rep.text, gmailConfigured: qcGmail.configured };
+}
+async function doQcReportRunNow(params) {
+  const { setupNeeded } = await qcSettingsGet();
+  if (setupNeeded) return { success: false, setupNeeded: true, error: QC_SETUP_MSG };
+  const date = qcIsDate(params.date) ? params.date : qcPrevDay(qcKwNow().date);
+  if (date > qcKwNow().date) return { success: false, error: 'That date is in the future.' };
+  const force = params.force === true || params.force === 'true';
+  const existing = (await qcRunsForDate(date)).filter(r => r.status === 'done' && r.draft_id);
+  if (existing.length && !force) return { success: false, needsForce: true, reportDate: date, error: 'A draft for ' + date + ' was already created (' + (existing[0].manual ? 'manually' : 'by the daily run') + ' at ' + qcKwStamp(existing[0].finished_at || existing[0].started_at) + ' Kuwait). Create another one?' };
+  const r = await qcRunOnce(date, true, (params.authenticatedName || params.role || '').toString(), !!existing.length);
+  if (r.status === 'failed') return { success: false, reportDate: date, error: r.error };
+  return { success: true, reportDate: date, draftId: r.draftId, summary: r.summary, recreated: !!existing.length };
+}
+// ---- end Release 116 ----
+
+// ============================================================
 // MCP SERVER — lets Claude (or any other MCP-compatible tool) work with
 // this system directly in a conversation. Separate from the /api used by
 // the browser app: these tools speak in plain order numbers and readable
@@ -7274,5 +7664,7 @@ if (require.main === module) {
     slipPromptText, slipPromptKeyboard, slipBarcodeText, slipBarcodeKeyboard, slipMasterText, slipMasterKeyboard, slipSummaryText, slipSummaryKeyboard, slipReceiptText,
     slipSheetSku, slipSheetRef, slipSheetHas, slipSheetNeeds, slipSheetChanges, slipSheetPayload, slipSheetPlan, slipSheetDone,   // Release 113
     slipDecodeImage, slipShrink, tgEsc, tgPlain, SLIP_TTL_MS,
-    MACH_PEOPLE, embMachPersonOf, embPersonFix, embPersonArg, embFixText, embFixResult };   // Release 114 (automations/automation8-tests)
+    MACH_PEOPLE, embMachPersonOf, embPersonFix, embPersonArg, embFixText, embFixResult,   // Release 114 (automations/automation8-tests)
+    qcKwNow, qcPrevDay, qcDayWindow, qcTickDecision, qcValidTime, qcValidEmail, qcNormSku, qcEsc, qcSubject, qcBucketJobs, qcMatchFulfilment, qcFulfilmentCheck, qcShopFromGql,
+    qcSummary, qcReportHtml, qcReportText, qcMimeMessage, qcB64Url, qcGmailAdapter, qcSettingsPatch, buildQcReport };   // Release 116 (automations/automation10-tests)
 }
