@@ -294,7 +294,7 @@ const MAX_FABRIC_SLOTS = 6;
 
 // Which actions each role may call. Admin bypasses this check entirely.
 const ROLE_PERMISSIONS = {
-  inventory: ['getOrders', 'handPartsList', 'getOrder', 'getOrderByOrderNo', 'getOrderTimeline', 'orderNotesList', 'orderNoteAdd', 'updateOrderDetails', 'updateFabric', 'updateFabricDetails', 'setSkuFabric', 'skuLineSet', 'skuLineRemove', 'skuConfirm', 'fabricStockList', 'updateMachEmb', 'updateHandEmb', 'markDone'],
+  inventory: ['getOrders', 'handPartsList', 'getOrder', 'getOrderByOrderNo', 'getOrderTimeline', 'orderNotesList', 'orderNoteAdd', 'orderNoteDelete', 'updateOrderDetails', 'updateFabric', 'updateFabricDetails', 'setSkuFabric', 'skuLineSet', 'skuLineRemove', 'skuConfirm', 'fabricStockList', 'updateMachEmb', 'updateHandEmb', 'markDone'],   // Release 117: orderNoteDelete = the same roles that may add a note
   master: ['getOrders', 'handPartsList', 'getOrder', 'getOrderByOrderNo', 'getOrderTimeline', 'orderNotesList', 'updateTailor', 'sendOrderEmb', 'embReady', 'embMasterReceive', 'masterStart', 'masterPause', 'masterResume', 'masterFinish'], // masters can no longer return / reject — only QC rejects
   tailor: [
     'getOrders', 'getOrder', 'getOrderByOrderNo', 'getOrderTimeline', 'orderNotesList', 'markDone', 'sendOrderEmb', 'getSamples', 'markSampleDone', 'sendSampleEmb',
@@ -325,7 +325,7 @@ const ROLE_PERMISSIONS = {
   // Same access as Admin, except it cannot delete orders/samples or remove
   // staff — those three stay Admin-only.
   fulfillment: [
-    'getOrders', 'handPartsList', 'getOrder', 'getOrderByOrderNo', 'getOrderTimeline', 'orderNotesList', 'orderNoteAdd', 'addOrder', 'updateOrderDetails', 'updateFabric', 'updateFabricDetails', 'setSkuFabric', 'skuLineSet', 'skuLineRemove', 'skuConfirm',
+    'getOrders', 'handPartsList', 'getOrder', 'getOrderByOrderNo', 'getOrderTimeline', 'orderNotesList', 'orderNoteAdd', 'orderNoteDelete', 'addOrder', 'updateOrderDetails', 'updateFabric', 'updateFabricDetails', 'setSkuFabric', 'skuLineSet', 'skuLineRemove', 'skuConfirm',
     'updateMachEmb', 'updateHandEmb', 'updateMaster', 'updateTailor',
     'masterStart', 'masterPause', 'masterResume', 'masterFinish', 'masterReturn',
     'setEmbPerson', 'driverList', 'driverPickup', 'driverAssign', 'embAdminReceive', 'embBatch', 'abdBatches', 'embUndoFinish', 'fabricStockList', 'embExtraFabric', 'shopList', 'shopOrder', 'shopFulfil', 'shopComment', 'shopNote', 'shopTags', 'shopEmail', 'embReady', 'embMasterReceive', 'embAssignWorker',
@@ -2304,6 +2304,7 @@ async function routeActionInner(action, params) {
     case 'getOrderTimeline': return doGetOrderTimeline(params);
     case 'orderNotesList': return doOrderNotesList(params);   // Release 111
     case 'orderNoteAdd': return doOrderNoteAdd(params);       // Release 111
+    case 'orderNoteDelete': return doOrderNoteDelete(params); // Release 117
     case 'dousidehPing': return { success: true, sendsBack: DOUSIDEH_ENABLED };
     case 'dousidehOrderEvents': return doDousidehOrderEvents(params);
     case 'addOrder': return doAddOrder(params);
@@ -3211,6 +3212,44 @@ async function doOrderNoteAdd(params) {
   const saved = Array.isArray(ins) ? ins[0] : ins;
   return { success: true, row, note: { id: saved && saved.id != null ? saved.id : null, at, text, actor } };
 }
+
+// ---- Release 117 (Automation #12): delete one note ----
+// === R117 NOTE-ID START
+// The note id as the browser sends it (number or digit string) -> positive whole number, or null for anything
+// else (0, negatives, floats, junk, missing). Pure - no network - so it is unit-tested on its own.
+function parseNoteId(v) {
+  if (typeof v === 'number') return (Number.isSafeInteger(v) && v > 0) ? v : null;
+  if (typeof v === 'string' && /^\s*\d+\s*$/.test(v)) { const n = Number(v); return (Number.isSafeInteger(n) && n > 0) ? n : null; }
+  return null;
+}
+// === R117 NOTE-ID END
+
+// Delete ONE note of ONE order line. The only row that can go is order_events where id = noteId AND order_id =
+// this line AND kind = 'note' - never another kind, never another order's note, and never the pinned
+// orders.notes field (that is edited via Edit Order). Because the order_events row itself is removed, the note
+// also leaves the order timeline and the note count - intended, nothing else to book-keep.
+// Prefer: return=representation gives back the deleted rows, so a second tap (or a note somebody else already
+// deleted) is answered with a clear "not found" instead of a silent success.
+async function doOrderNoteDelete(params) {
+  const row = parseRow(params);
+  if (!row) return { success: false, error: 'Invalid row.' };
+  const noteId = parseNoteId(params.noteId);
+  if (!noteId) return { success: false, error: 'Invalid note.' };
+  const id = row - 2;
+  const recs = await sbFetch('GET', `orders?id=eq.${id}&select=id,order_no,sku&limit=1`);
+  const rec = recs && recs[0];
+  if (!rec || isBlankOrder_(rec)) return { success: false, error: 'Order not found.' };
+  let gone;
+  try {
+    gone = await sbFetch('DELETE', `order_events?id=eq.${noteId}&order_id=eq.${rec.id}&kind=eq.note`, undefined, { Prefer: 'return=representation' });
+  } catch (e) {
+    console.error('order note delete failed:', e.message);
+    return { success: false, error: 'Could not delete the note.' };
+  }
+  if (!Array.isArray(gone) || !gone.length) return { success: false, error: 'That note was not found — it may already be deleted.' };
+  return { success: true, row, deletedId: noteId };
+}
+// ---- end Release 117 ----
 // === R111 NOTES END
 
 function isBlankOrder_(rec) {
