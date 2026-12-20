@@ -2807,12 +2807,15 @@ async function doSampleSetQty(params) {
 // Release 118 (Automation #13): every row carries the order's fabric status (orders.fabric_status, see issuedStatusOf), and
 // Ready Made orders are included by ORDER date (created_at) - they never get a master (doUpdateFabric clears it), so they
 // never showed here before. Register "uses" matched to a Ready Made order stay with it instead of becoming a stock-only row.
+// Release 120 (Automation #15): the status is the line's FULL current stage (Remake / With tailor / Done …, issuedStatusOf) and is
+// never blank; a register movement that names its order only in the note ("(orders 123, 124)", "order 123", "#123") still gets
+// its order no. and finds its tracker order (issuedOrderNosOf); a leading # on either side no longer breaks the matching.
 async function doIssuedReport(params) {
   const ok = d => /^\d{4}-\d{2}-\d{2}$/.test(String(d || ''));
   const from = ok(params.from) ? params.from : new Date(Date.now() - 30 * 864e5).toISOString().slice(0, 10), to = ok(params.to) ? params.to : new Date().toISOString().slice(0, 10);
   if (to < from) return { success: false, error: 'The "to" date is before the "from" date.' };
   const a = new Date(from + 'T00:00:00+03:00').toISOString(), b = new Date(new Date(to + 'T00:00:00+03:00').getTime() + 864e5).toISOString();   // Kuwait days
-  const sel = 'id,order_no,sku,master,master_assigned_at,fabric_name,fabric_made_in,garment_type,size,length,is_done,tailor,fabric_status,fabric_source,created_at';   // Release 118: + fabric_status, fabric_source, created_at
+  const sel = 'id,order_no,sku,master,master_assigned_at,fabric_name,fabric_made_in,garment_type,size,length,is_done,tailor,fabric_status,fabric_source,created_at,machine_emb,hand_emb,rework_note,remarks,cleanup_at';   // Release 118: + fabric_status, fabric_source, created_at · Release 120: + machine_emb, hand_emb, rework_note, remarks, cleanup_at (full status)
   const orders = (await sbFetch('GET', `orders?master=not.is.null&master_assigned_at=gte.${encodeURIComponent(a)}&master_assigned_at=lt.${encodeURIComponent(b)}&select=${sel}&order=master_assigned_at.asc&limit=10000`)) || [];
   // Release 118: Ready Made orders by order date - same Kuwait-day bounds as master_assigned_at above
   const rmIn = encodeURIComponent('(' + FABRIC_STATUSES.filter(isReadyMadeStatus).map(v => '"' + v + '"').join(',') + ')');
@@ -2845,17 +2848,29 @@ async function doIssuedReport(params) {
     });
     return { status: sk.fabric_status || '', lines };
   };
-  const byOrder = {}; uses.forEach(u => { const k = norm(u.orderNo).replace(/^#/, ''); if (k) (byOrder[k] = byOrder[k] || []).push(u); });
-  const usedFor = (o) => { const k = norm(o.order_no).replace(/^#/, ''), list = byOrder[k] || []; const base = norm(o.sku).split(/[-_\/]+/)[0];
+  // Release 120: a movement's order numbers = its recorded order no., else the ones named in its note (issuedOrderNosOf). Leading # and
+  // spaces are ignored on both sides (register "#1001" = tracker "1001"). A note naming several orders is filed under the first one that
+  // is a tracker row in these dates (so one movement is never counted under two rows), else under its first number.
+  const rawNo = v => String(v || '').trim().replace(/^#\s*/, ''), cleanNo = v => norm(v).replace(/^#/, '');
+  const inRange = new Set(orders.concat(rmOrders).map(o => cleanNo(o.order_no)));
+  uses.forEach(u => { const no = rawNo(u.orderNo); u._nos = no ? [no] : issuedOrderNosOf(u.note); });
+  const byOrder = {}; uses.forEach(u => { const k = cleanNo(u._nos.find(n => inRange.has(cleanNo(n))) || u._nos[0]); if (k) (byOrder[k] = byOrder[k] || []).push(u); });
+  const usedFor = (o) => { const k = cleanNo(o.order_no), list = byOrder[k] || []; const base = norm(o.sku).split(/[-_\/]+/)[0];
     const mine = list.filter(u => !u.sku || norm(u.sku).split(/[-_\/]+/)[0] === base); mine.forEach(u => { u._used = true; }); return mine; };
   const fx = v => { const m = String(v || '').match(/^C:(.*)\|M:(.*)$/); return m ? { colour: m[1], metres: m[2] } : { colour: '', metres: '' }; };
+  // Release 120: lines waiting in QC = a pending atelier_jobs row for the order no. + SKU. One small query (order_no, sku of pending jobs
+  // only - never the whole atelier history); if it fails the report still succeeds and those lines show their non-QC stage.
+  const qcKey = (no, sku) => cleanNo(no) + '|' + norm(sku);
+  const inQc = new Set();
+  try { ((await sbFetch('GET', 'atelier_jobs?status=eq.pending&select=order_no,sku&limit=5000')) || []).forEach(j => inQc.add(qcKey(j.order_no, j.sku))); } catch (e) { }
+  const statusOf = o => issuedStatusOf(o, !!o && inQc.has(qcKey(o.order_no, o.sku)));   // Release 120: full status, never blank
   // === R118 ISSUED ROWS START
   // Release 118: one builder for both kinds of tracker row - "at" is master_assigned_at for a master issue, created_at (order date) for a Ready Made order
   const rowOf = (o, at) => {
     const sh = sheet(o.sku), t = fx(o.fabric_made_in), st = usedFor(o);
     const main = sh.lines.find(l => l.part === 'Main');
     return { at, master: o.master || '', orderNo: o.order_no || '', sku: o.sku || '', garment: o.garment_type || '', size: o.size || '', length: o.length || '',
-      status: issuedStatusOf(o),   // Release 118
+      status: statusOf(o),   // Release 118 · Release 120: full stage (Remake · With tailor (Ahmed), Done · Ready Made - Stock …)
       trackerFabric: [o.fabric_name, t.colour].filter(Boolean).join(' '), trackerMetres: t.metres ? Number(t.metres) || t.metres : '',
       fussStatus: sh.status, sheet: sh.lines, plannedMain: main ? main.metres : '', plannedTotal: Math.round(sh.lines.filter(l => l.unit === 'm' && l.part !== 'Interfacing').reduce((x, l) => x + l.metres, 0) * 100) / 100,
       stock: st.map(u => ({ at: u.at, code: u.code, qr: u.fabricId, name: (u.name + ' ' + (u.colour || '')).trim(), qty: u.qty, unit: u.unit })),
@@ -2869,16 +2884,20 @@ async function doIssuedReport(params) {
   // stock taken out in the period for orders that were given to a master before it (or not in the tracker)
   const rest = uses.filter(u => !u._used);
   if (rest.length) {
-    const nos = [...new Set(rest.map(u => String(u.orderNo || '').trim()).filter(Boolean))].slice(0, 300);
+    // Release 120: the lookup list also carries the order numbers named only in a movement's note (# stripped, so "#1001" finds "1001")
+    const nos = [...new Set(rest.flatMap(u => u._nos.map(rawNo)).filter(Boolean))].slice(0, 300);
     let other = [];
     if (nos.length) try { other = (await sbFetch('GET', `orders?order_no=in.(${nos.map(n => '"' + n.replace(/"/g, '') + '"').join(',')})&select=${sel}&limit=2000`)) || []; } catch (e) { }
-    const oBy = {}; other.forEach(o => { (oBy[norm(o.order_no)] = oBy[norm(o.order_no)] || []).push(o); });
+    const oBy = {}; other.forEach(o => { const k = cleanNo(o.order_no); (oBy[k] = oBy[k] || []).push(o); });
     rest.forEach(u => {
-      const cands = oBy[norm(u.orderNo)] || [], base = norm(u.sku).split(/[-_\/]+/)[0];
-      const o = cands.find(x => !u.sku || norm(x.sku).split(/[-_\/]+/)[0] === base) || cands[0] || null;
+      // Release 120: the first of the movement's order numbers that is in the tracker wins (recorded order no., else the note's numbers in order);
+      // all of them are shown in the row's order no. ("1001, 1002"), and a row is kept even when none resolves - never dropped.
+      const base = norm(u.sku).split(/[-_\/]+/)[0];
+      let o = null;
+      for (const n of u._nos) { const cands = oBy[cleanNo(n)] || []; if (!cands.length) continue; o = cands.find(x => !u.sku || norm(x.sku).split(/[-_\/]+/)[0] === base) || cands[0]; break; }
       const sh = sheet(u.sku || (o && o.sku) || ''), main = sh.lines.find(l => l.part === 'Main');
-      rows.push({ at: u.at, master: o ? (o.master || '') : '', orderNo: u.orderNo || (o && o.order_no) || '', sku: u.sku || (o && o.sku) || '', garment: o ? o.garment_type || '' : '', size: o ? o.size || '' : '', length: o ? o.length || '' : '',
-        status: issuedStatusOf(o),   // Release 118: '' when the register use matched no tracker order
+      rows.push({ at: u.at, master: o ? (o.master || '') : '', orderNo: u._nos.map(rawNo).join(', ') || (o && o.order_no) || '', sku: u.sku || (o && o.sku) || '', garment: o ? o.garment_type || '' : '', size: o ? o.size || '' : '', length: o ? o.length || '' : '',
+        status: statusOf(o),   // Release 118 · Release 120: "Stock taken out — no tracker order" when the movement matched no tracker order (never blank)
         trackerFabric: o ? [o.fabric_name, fx(o.fabric_made_in).colour].filter(Boolean).join(' ') : '', trackerMetres: o ? (fx(o.fabric_made_in).metres || '') : '',
         fussStatus: sh.status, sheet: sh.lines, plannedMain: main ? main.metres : '', plannedTotal: Math.round(sh.lines.filter(l => l.unit === 'm' && l.part !== 'Interfacing').reduce((x, l) => x + l.metres, 0) * 100) / 100,
         stock: [{ at: u.at, code: u.code, qr: u.fabricId, name: (u.name + ' ' + (u.colour || '')).trim(), qty: u.qty, unit: u.unit }], stockMetres: u.unit === 'm' ? u.qty : 0, done: o ? !!o.is_done : false,
@@ -2889,19 +2908,64 @@ async function doIssuedReport(params) {
   return { success: true, from, to, rows, regError };
 }
 
-// ---- Release 118 (Automation #13): the order's fabric status as shown on the Issued report / Excel (pure) ----
+// ---- Release 118 (Automation #13) / Release 120 (Automation #15): the order's status as shown on the Issued report / Excel (pure) ----
 // === R118 STATUS START
-// orders.fabric_status verbatim ("Available", "Not Available", "Ready Made - Stock", "Ready Made - Found in Factory"); '' when
-// there is no status or no tracker order. A ready-made piece that went for alteration is "Available" with fabric_source
-// "RM:Factory" / "RM:Stock" (doUpdateFabric) - its ready-made origin stays visible: "Available · Ready made (Factory)".
-function issuedStatusOf(o) {
-  if (!o) return '';
-  const st = String(o.fabric_status || '').trim(), m = String(o.fabric_source || '').trim().match(/^RM:(Factory|Stock)$/i);
-  if (!m || /^Ready Made/i.test(st)) return st;
-  const origin = 'Ready made (' + (m[1].toLowerCase() === 'factory' ? 'Factory' : 'Stock') + ')';
-  return st ? st + ' · ' + origin : origin;
+// Release 118: orders.fabric_status verbatim ("Available", "Not Available", "Ready Made - Stock", "Ready Made - Found in Factory").
+// A ready-made piece that went for alteration is "Available" with fabric_source "RM:Factory" / "RM:Stock" (doUpdateFabric) - its
+// ready-made origin stays visible: "Available · Ready made (Factory)".
+// Release 120: the FULL status, never blank - Zeeshan wants to see where every line is (remake, with a tailor, done …), not only
+// its fabric status. Same ladder as ceoStage (CEO connector) and stageOf (frontend), top to bottom:
+//   cleanup_at → "Removed (cleanup)" · is_done → "Done" (+ " · Ready Made - Stock" / " · Ready made (Factory)" when the piece was ready made)
+//   Ready Made fabric_status → verbatim · pending QC job (inQc) → "In QC" · machine / hand embroidery active (same codes as ceoEmbRed)
+//   → "Machine embroidery" / "Hand embroidery" · tailor → "With tailor (Ahmed)" · master → "With master (cutting)"
+//   fabric_status "Not Available" / "Available" verbatim (+ the Release 118 origin tag) · no fabric_status → "Fabric not checked".
+// A rework_note on a line that is not Done / Removed prefixes the stage: "Remake · …" when the note says Remake, else "Rework · …"
+// (the note's own text, names and dates are NOT copied into the status). No tracker order at all (a stock movement the tracker does
+// not know) → "Stock taken out — no tracker order". It is the line's state NOW (at export time), not when the fabric was issued.
+const ISSUED_NO_ORDER_STATUS = 'Stock taken out — no tracker order';
+const ISSUED_EMB_ACTIVE = /^(RED|NEED|RCVD|WORK|PAUSE|SENT|READY|TRANSIT)[|:]/;   // = ceoEmbRed (kept identical; tests/automation15 checks)
+function issuedStatusOf(o, inQc) {
+  if (!o) return ISSUED_NO_ORDER_STATUS;
+  if (o.cleanup_at) return 'Removed (cleanup)';
+  const st = String(o.fabric_status || '').trim(), m = String(o.fabric_source || '').trim().match(/^RM:(Factory|Stock)$/i), isRM = /^Ready Made/i.test(st);
+  const origin = isRM ? st : (m ? 'Ready made (' + (m[1].toLowerCase() === 'factory' ? 'Factory' : 'Stock') + ')' : '');
+  if (o.is_done) return 'Done' + (origin ? ' · ' + origin : '');
+  const tailor = String(o.tailor || '').trim();
+  let stage;
+  if (isRM) stage = st;
+  else if (inQc) stage = 'In QC';
+  else if (ISSUED_EMB_ACTIVE.test(o.machine_emb || '')) stage = 'Machine embroidery';
+  else if (ISSUED_EMB_ACTIVE.test(o.hand_emb || '')) stage = 'Hand embroidery';
+  else if (tailor) stage = 'With tailor (' + tailor + ')';
+  else if (o.master) stage = 'With master (cutting)';
+  else stage = (st || 'Fabric not checked') + (origin ? ' · ' + origin : '');
+  const note = String(o.rework_note || '').trim();
+  return note ? (/remake/i.test(note) ? 'Remake · ' : 'Rework · ') + stage : stage;
 }
 // === R118 STATUS END
+
+// ---- Release 120 (Automation #15): order number(s) named in a register stock-movement note (pure, conservative) ----
+// === R120 NOTE ORDER START
+// Only explicit mentions count, in this order:
+//   1. the register's own parenthesised list "(orders 123, 124)" / "(order 123)" (its emb_parse_note format) - when present, that is the answer;
+//   2. else "order 12345", "order no. 12345", "orders 12, 13 and 14", "#12345" anywhere in the text (an "-ex" style suffix is kept).
+// Bare numbers are NEVER order numbers: dates (12/05/2026), metres (3.5 m), fabric codes (CR-01) and "QR #12" stay what they are.
+// A number glued to a letter, a slash, a decimal or a time ("order 1234m", "order 12/05", "order 3.5") is not taken either.
+function issuedOrderNosOf(note) {
+  const s = String(note || ''), out = [], NUM = '(\\d+(?:-[a-z]+\\d*)?)(?![\\w\\/]|\\.\\d|:\\d)';
+  const add = v => { if (v && !out.includes(v)) out.push(v); };
+  const one = new RegExp('^#?' + NUM + '$', 'i');
+  const list = txt => { for (const w of String(txt).split(/\s*(?:,|;|&|\band\b)\s*/i)) { const m = w.trim().match(one); if (!m) break; add(m[1]); } };   // comma / and separated; stops at the first non-number
+  const paren = /\((?:orders?|order\s*nos?\.?)\s*[:#]?\s*([^)]+)\)/gi;
+  let m; while ((m = paren.exec(s))) list(m[1]);
+  if (out.length) return out;
+  const word = new RegExp('\\borders?\\s*(?:nos?\\.?|numbers?|nums?\\.?)?\\s*[:#]?\\s*#?' + NUM, 'gi'), more = new RegExp('^\\s*(?:,|;|&|and)\\s*#?' + NUM, 'i');
+  while ((m = word.exec(s))) { add(m[1]); let mm; while ((mm = s.slice(word.lastIndex).match(more))) { add(mm[1]); word.lastIndex += mm[0].length; } }
+  const hash = new RegExp('(?<!qr\\s{0,3})(?<![\\w#])#' + NUM, 'gi');   // "#1001" but not "QR #12" / "QR#12"
+  while ((m = hash.exec(s))) add(m[1]);
+  return out;
+}
+// === R120 NOTE ORDER END
 
 // Release 97: every material on a SKU's sheet in the Fabric & SKU register, with the stock item's code / QR no. / fabric type
 async function doSkuFabrics(params) {
