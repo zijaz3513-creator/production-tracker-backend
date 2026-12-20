@@ -2804,13 +2804,19 @@ async function doSampleSetQty(params) {
 //  - tracker: orders given to a master (master_assigned_at) with order no., SKU, the fabric typed on the order and its metres
 //  - Fabric & SKU register / FUSS: the SKU sheet (main / secondary / lining / piping / pleats, stock code + QR no. + metres per piece)
 //  - Fabric & SKU register: the stock actually taken out for that order (fabric history "use", register update 52)
+// Release 118 (Automation #13): every row carries the order's fabric status (orders.fabric_status, see issuedStatusOf), and
+// Ready Made orders are included by ORDER date (created_at) - they never get a master (doUpdateFabric clears it), so they
+// never showed here before. Register "uses" matched to a Ready Made order stay with it instead of becoming a stock-only row.
 async function doIssuedReport(params) {
   const ok = d => /^\d{4}-\d{2}-\d{2}$/.test(String(d || ''));
   const from = ok(params.from) ? params.from : new Date(Date.now() - 30 * 864e5).toISOString().slice(0, 10), to = ok(params.to) ? params.to : new Date().toISOString().slice(0, 10);
   if (to < from) return { success: false, error: 'The "to" date is before the "from" date.' };
   const a = new Date(from + 'T00:00:00+03:00').toISOString(), b = new Date(new Date(to + 'T00:00:00+03:00').getTime() + 864e5).toISOString();   // Kuwait days
-  const sel = 'id,order_no,sku,master,master_assigned_at,fabric_name,fabric_made_in,garment_type,size,length,is_done,tailor';
+  const sel = 'id,order_no,sku,master,master_assigned_at,fabric_name,fabric_made_in,garment_type,size,length,is_done,tailor,fabric_status,fabric_source,created_at';   // Release 118: + fabric_status, fabric_source, created_at
   const orders = (await sbFetch('GET', `orders?master=not.is.null&master_assigned_at=gte.${encodeURIComponent(a)}&master_assigned_at=lt.${encodeURIComponent(b)}&select=${sel}&order=master_assigned_at.asc&limit=10000`)) || [];
+  // Release 118: Ready Made orders by order date - same Kuwait-day bounds as master_assigned_at above
+  const rmIn = encodeURIComponent('(' + FABRIC_STATUSES.filter(isReadyMadeStatus).map(v => '"' + v + '"').join(',') + ')');
+  const rmOrders = (await sbFetch('GET', `orders?fabric_status=in.${rmIn}&created_at=gte.${encodeURIComponent(a)}&created_at=lt.${encodeURIComponent(b)}&select=${sel}&order=created_at.asc&limit=10000`)) || [];
   let reg = null, uses = [], regError = '';
   try { await doGetFabricInventory(); reg = _fabRegRaw; } catch (e) { regError = 'Fabric & SKU register: ' + e.message; }
   try { const j = await fabRegCall('GET', { resource: 'history', action: 'uses', from, to }); uses = j.uses || []; }
@@ -2843,15 +2849,23 @@ async function doIssuedReport(params) {
   const usedFor = (o) => { const k = norm(o.order_no).replace(/^#/, ''), list = byOrder[k] || []; const base = norm(o.sku).split(/[-_\/]+/)[0];
     const mine = list.filter(u => !u.sku || norm(u.sku).split(/[-_\/]+/)[0] === base); mine.forEach(u => { u._used = true; }); return mine; };
   const fx = v => { const m = String(v || '').match(/^C:(.*)\|M:(.*)$/); return m ? { colour: m[1], metres: m[2] } : { colour: '', metres: '' }; };
-  const rows = orders.map(o => {
+  // === R118 ISSUED ROWS START
+  // Release 118: one builder for both kinds of tracker row - "at" is master_assigned_at for a master issue, created_at (order date) for a Ready Made order
+  const rowOf = (o, at) => {
     const sh = sheet(o.sku), t = fx(o.fabric_made_in), st = usedFor(o);
     const main = sh.lines.find(l => l.part === 'Main');
-    return { at: o.master_assigned_at, master: o.master, orderNo: o.order_no || '', sku: o.sku || '', garment: o.garment_type || '', size: o.size || '', length: o.length || '',
+    return { at, master: o.master || '', orderNo: o.order_no || '', sku: o.sku || '', garment: o.garment_type || '', size: o.size || '', length: o.length || '',
+      status: issuedStatusOf(o),   // Release 118
       trackerFabric: [o.fabric_name, t.colour].filter(Boolean).join(' '), trackerMetres: t.metres ? Number(t.metres) || t.metres : '',
       fussStatus: sh.status, sheet: sh.lines, plannedMain: main ? main.metres : '', plannedTotal: Math.round(sh.lines.filter(l => l.unit === 'm' && l.part !== 'Interfacing').reduce((x, l) => x + l.metres, 0) * 100) / 100,
       stock: st.map(u => ({ at: u.at, code: u.code, qr: u.fabricId, name: (u.name + ' ' + (u.colour || '')).trim(), qty: u.qty, unit: u.unit })),
       stockMetres: Math.round(st.reduce((x, u) => x + (u.unit === 'm' ? u.qty : 0), 0) * 100) / 100, done: !!o.is_done };
-  });
+  };
+  const rows = orders.map(o => rowOf(o, o.master_assigned_at));
+  // Release 118: Ready Made orders (by order date) - never twice (an order that somehow also has a master in the range stays a master row), blank orders skipped
+  const seenId = new Set(orders.map(o => o.id));
+  rmOrders.forEach(o => { if (seenId.has(o.id) || isBlankOrder_(o)) return; seenId.add(o.id); rows.push(rowOf(o, o.created_at)); });
+  // === R118 ISSUED ROWS END
   // stock taken out in the period for orders that were given to a master before it (or not in the tracker)
   const rest = uses.filter(u => !u._used);
   if (rest.length) {
@@ -2863,7 +2877,8 @@ async function doIssuedReport(params) {
       const cands = oBy[norm(u.orderNo)] || [], base = norm(u.sku).split(/[-_\/]+/)[0];
       const o = cands.find(x => !u.sku || norm(x.sku).split(/[-_\/]+/)[0] === base) || cands[0] || null;
       const sh = sheet(u.sku || (o && o.sku) || ''), main = sh.lines.find(l => l.part === 'Main');
-      rows.push({ at: u.at, master: o ? (o.master || '') : '', orderNo: u.orderNo || '', sku: u.sku || (o && o.sku) || '', garment: o ? o.garment_type || '' : '', size: o ? o.size || '' : '', length: o ? o.length || '' : '',
+      rows.push({ at: u.at, master: o ? (o.master || '') : '', orderNo: u.orderNo || (o && o.order_no) || '', sku: u.sku || (o && o.sku) || '', garment: o ? o.garment_type || '' : '', size: o ? o.size || '' : '', length: o ? o.length || '' : '',
+        status: issuedStatusOf(o),   // Release 118: '' when the register use matched no tracker order
         trackerFabric: o ? [o.fabric_name, fx(o.fabric_made_in).colour].filter(Boolean).join(' ') : '', trackerMetres: o ? (fx(o.fabric_made_in).metres || '') : '',
         fussStatus: sh.status, sheet: sh.lines, plannedMain: main ? main.metres : '', plannedTotal: Math.round(sh.lines.filter(l => l.unit === 'm' && l.part !== 'Interfacing').reduce((x, l) => x + l.metres, 0) * 100) / 100,
         stock: [{ at: u.at, code: u.code, qr: u.fabricId, name: (u.name + ' ' + (u.colour || '')).trim(), qty: u.qty, unit: u.unit }], stockMetres: u.unit === 'm' ? u.qty : 0, done: o ? !!o.is_done : false,
@@ -2873,6 +2888,20 @@ async function doIssuedReport(params) {
   rows.sort((x, y) => String(x.at).localeCompare(String(y.at)));
   return { success: true, from, to, rows, regError };
 }
+
+// ---- Release 118 (Automation #13): the order's fabric status as shown on the Issued report / Excel (pure) ----
+// === R118 STATUS START
+// orders.fabric_status verbatim ("Available", "Not Available", "Ready Made - Stock", "Ready Made - Found in Factory"); '' when
+// there is no status or no tracker order. A ready-made piece that went for alteration is "Available" with fabric_source
+// "RM:Factory" / "RM:Stock" (doUpdateFabric) - its ready-made origin stays visible: "Available · Ready made (Factory)".
+function issuedStatusOf(o) {
+  if (!o) return '';
+  const st = String(o.fabric_status || '').trim(), m = String(o.fabric_source || '').trim().match(/^RM:(Factory|Stock)$/i);
+  if (!m || /^Ready Made/i.test(st)) return st;
+  const origin = 'Ready made (' + (m[1].toLowerCase() === 'factory' ? 'Factory' : 'Stock') + ')';
+  return st ? st + ' · ' + origin : origin;
+}
+// === R118 STATUS END
 
 // Release 97: every material on a SKU's sheet in the Fabric & SKU register, with the stock item's code / QR no. / fabric type
 async function doSkuFabrics(params) {
