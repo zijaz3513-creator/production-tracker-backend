@@ -295,9 +295,10 @@ const MAX_FABRIC_SLOTS = 6;
 // Which actions each role may call. Admin bypasses this check entirely.
 const ROLE_PERMISSIONS = {
   inventory: ['getOrders', 'handPartsList', 'getOrder', 'getOrderByOrderNo', 'getOrderTimeline', 'orderNotesList', 'orderNoteAdd', 'orderNoteDelete', 'updateOrderDetails', 'updateFabric', 'updateFabricDetails', 'setSkuFabric', 'skuLineSet', 'skuLineRemove', 'skuConfirm', 'fabricStockList', 'updateMachEmb', 'updateHandEmb', 'markDone'],   // Release 117: orderNoteDelete = the same roles that may add a note
-  master: ['getOrders', 'handPartsList', 'getOrder', 'getOrderByOrderNo', 'getOrderTimeline', 'orderNotesList', 'updateTailor', 'sendOrderEmb', 'embReady', 'embMasterReceive', 'masterStart', 'masterPause', 'masterResume', 'masterFinish'], // masters can no longer return / reject — only QC rejects
+  master: ['getOrders', 'handPartsList', 'getOrder', 'getOrderByOrderNo', 'getOrderTimeline', 'orderNotesList', 'updateTailor', 'sendOrderEmb', 'embReady', 'embMasterReceive', 'masterStart', 'masterPause', 'masterResume', 'masterFinish', 'embConfirmReceivedBack'], // masters can no longer return / reject — only QC rejects · Release 121: + embConfirmReceivedBack (assigned master only, checked server-side)
   tailor: [
     'getOrders', 'getOrder', 'getOrderByOrderNo', 'getOrderTimeline', 'orderNotesList', 'markDone', 'sendOrderEmb', 'getSamples', 'markSampleDone', 'sendSampleEmb',
+    'embConfirmReceivedBack',   // Release 121: the assigned tailor confirms embroidery physically back (order or sample) — checked server-side
     // Aeon Workstation — tailor floor
     'atelierMyOrders', 'atelierStartJob', 'atelierPauseJob', 'atelierResumeJob', 'atelierFinishJob', // tailors can no longer return a job — only QC rejects
     
@@ -319,7 +320,7 @@ const ROLE_PERMISSIONS = {
   driver: ['getOrder', 'getOrderByOrderNo', 'driverList', 'driverPickup'],
   machemb: ['getOrders', 'getOrder', 'getOrderByOrderNo', 'getOrderTimeline', 'orderNotesList', 'getSamples', 'receiveSampleEmb', 'embReceive', 'embReceiveBatch', 'embBatch', 'abdBatches', 'embStart', 'embPause', 'embResume', 'embFinish', 'embReturn'],
   designer: ['getSamples', 'addSample'],
-  patternmaster: ['getSamples', 'assignSampleTailor', 'startSamplePattern', 'samplePmPause', 'samplePmResume', 'samplePmFinish'],
+  patternmaster: ['getSamples', 'assignSampleTailor', 'startSamplePattern', 'samplePmPause', 'samplePmResume', 'samplePmFinish', 'embConfirmReceivedBack'],   // Release 121: + embConfirmReceivedBack (own samples only)
   samplemachemb: ['getSamples', 'receiveSampleEmb'],
   samplehandemb: ['getSamples', 'receiveSampleEmb'],
   // Same access as Admin, except it cannot delete orders/samples or remove
@@ -331,7 +332,7 @@ const ROLE_PERMISSIONS = {
     'setEmbPerson', 'driverList', 'driverPickup', 'driverAssign', 'embAdminReceive', 'embBatch', 'abdBatches', 'embUndoFinish', 'fabricStockList', 'embExtraFabric', 'shopList', 'shopOrder', 'shopFulfil', 'shopComment', 'shopNote', 'shopTags', 'shopEmail', 'embReady', 'embMasterReceive', 'embAssignWorker',
     'markDone', 'undoMarkDone', 'updateUrgent', 'atelierJobsForLine',
     'getSamples', 'addSample', 'assignSampleTailor', 'assignSampleMaster',
-    'markSampleDone', 'undoSampleDone', 'sendSampleEmb', 'receiveSampleEmb',
+    'markSampleDone', 'undoSampleDone', 'sendSampleEmb', 'receiveSampleEmb', 'embConfirmReceivedBack',   // Release 121
     'listStaff', 'addStaff', 'reorderStaff',
     // Live tailor timers (read-only)
     'atelierLiveJobs',
@@ -2233,6 +2234,9 @@ function describeAction(action, p, result) {
     case 'embAssignWorker': return ['embroidery', `Hand embroidery — assigned to ${result.person}`];
     case 'embAdminReceive': return ['embroidery', `Machine embroidery — admin received it back from ${result.person || 'Abdullah'}${embTookText(result.value)}`];
     case 'embMasterReceive': return ['embroidery', `${result.kind === 'mach' ? 'Machine' : 'Hand'} embroidery — master received the item${result.person ? ' from ' + result.person : ''}${embTookText(result.value)}`];
+    // Release 121 (Automation #19): the receiver (master / tailor / admin) confirmed the piece is physically back although the embroidery desk never
+    // updated the tracker. Samples log themselves (params.row is a sample row, not an order row) - see doEmbConfirmReceivedBack.
+    case 'embConfirmReceivedBack': return (result.already || result.sample) ? null : ['embroidery', embReceivedBackText(result.kind, result.by)];
     // Release 114: the (corrected) person is named on every machine-desk step; embFixText adds "name corrected from X to Y" only when it changed
     case 'embReceive': return result.already ? null : ['embroidery', `${kindWord}${p.kind === 'mach' && result.person ? ' (' + result.person + ')' : ''} — received at the embroidery desk${embFixText(result)}`];
     case 'embStart': return result.already ? null : ['embroidery', `${kindWord}${result.person ? ' (' + result.person + ')' : ''} — work started${embFixText(result)}`];
@@ -2318,6 +2322,7 @@ async function routeActionInner(action, params) {
     case 'embAssignWorker': return doEmbAssignWorker(params);
     case 'embAdminReceive': return doEmbAdminReceive(params);
     case 'embMasterReceive': return doEmbMasterReceive(params);
+    case 'embConfirmReceivedBack': return doEmbConfirmReceivedBack(params);   // Release 121
     case 'embReceiveBatch': return doEmbReceiveBatch(params);
     case 'embBatch': return doEmbBatch(params);
     case 'abdBatches': return { success: true, batches: (await cfgGet('abd_batches')) || {} };
@@ -3817,6 +3822,92 @@ async function doEmbMasterReceive(params) {
 }
 
 // ============================================================
+// Release 121 (Automation #19): "Already received back — embroidery done".
+// Zeeshan (2026-12-22): machine / hand embroidery used to be done without the tracker, so pieces the master or tailor already has
+// back are still "with embroidery" in the data and every gate (master resume / finish, assign tailor, sample finish / mark done)
+// blocks them. The person HOLDING the piece can now confirm physical receipt. It writes the SAME value the normal receive would:
+//   machine, person Abdullah  -> AREC|stamp(|doneStamp|totalMs)   (what the admin's receive writes; unblocks master start / assign)
+//   machine, Asif / anyone    -> MREC|stamp(|doneStamp|totalMs)   (what the master's "Receive from Asif" writes)
+//   hand                      -> MREC|stamp(|doneStamp|totalMs)   (what the master's "Receive item" writes)
+//   sample (either kind)      -> GREEN|stamp                      (what receiveSampleEmb writes)
+// The embroidery person and any stored working time are kept; the other kind, the master / tailor assignment and the cutting /
+// stitching timers are never touched. Idempotent: already received back = success, no second timeline entry. The embroidery desks'
+// own receive / start / finish flows are unchanged - this is only the receiver's confirmation, and it is written to the timeline
+// with the confirming person's name so the admin can see who confirmed and when.
+// === R121 RECEIVED BACK START
+const EMB_RB_PENDING = ['NEED', 'RED', 'READY', 'SENT', 'TRANSIT', 'RCVD', 'WORK', 'PAUSE', 'DONE', 'GREEN', 'BACK'];   // not yet received back
+const EMB_RB_RECEIVED = ['AREC', 'MREC'];                                                                            // already received back
+function embReceivedBackText(kind, by) {
+  return (kind === 'hand' ? 'Hand' : 'Machine') + ' embroidery — confirmed received back by ' + (by || 'unknown') + ' (embroidery was not updated in the tracker)';
+}
+// Pure: the order's new value for one kind -> { already:true, code } | { error } | { code, col, value }
+function embReceivedBackPlan(kind, rec, stamp) {
+  const col = kind === 'mach' ? 'machine_emb' : 'hand_emb';
+  const cur = parseEmbValue(rec && rec[col]);
+  if (EMB_RB_RECEIVED.indexOf(cur.code) !== -1) return { already: true, code: cur.code, col };
+  if (EMB_RB_PENDING.indexOf(cur.code) === -1) return { error: 'No ' + (kind === 'hand' ? 'hand' : 'machine') + ' embroidery is recorded on this order — nothing to confirm.' };
+  const code = (kind === 'mach' && rec.mach_emb_person === 'Abdullah') ? 'AREC' : 'MREC';
+  return { code, col, value: code + '|' + (stamp || embStampNow()) + embDoneTail(rec[col]) };
+}
+// Pure: the sample's new value -> { already:true } | { error } | { value }
+function sampleReceivedBackPlan(kind, rec, stamp) {
+  const person = rec && rec[kind === 'mach' ? 'mach_emb_person' : 'hand_emb_person'];
+  if (!person) return { error: 'This sample has no ' + (kind === 'hand' ? 'hand' : 'machine') + ' embroidery person assigned — nothing to confirm.' };
+  const st = String((rec && rec[kind === 'mach' ? 'mach_emb_status' : 'hand_emb_status']) || '');
+  if (st.startsWith('GREEN')) return { already: true, person };
+  return { person, value: 'GREEN|' + (stamp || embStampNow()) };
+}
+// Pure: who may confirm -> '' (allowed) or the refusal text. Orders: admin / fulfillment, the assigned master, the assigned tailor.
+// Samples: admin / fulfillment, the assigned tailor, the pattern master on the sample. Nobody else (embroidery staff keep their own flows).
+function embReceivedBackWho(rec, role, name, isSample) {
+  const r = (role || '').toString(), n = (name || '').toString().trim();
+  if (r === 'admin' || r === 'fulfillment') return '';
+  if (!rec) return 'Not found.';
+  if (r === 'tailor') return n && (rec.tailor || '').toString().trim() === n ? '' : 'This ' + (isSample ? 'sample' : 'order') + ' is not assigned to you' + (rec.tailor ? ' (tailor ' + rec.tailor + ')' : '') + '.';
+  if (!isSample && r === 'master') return n && (rec.master || '').toString().trim() === n ? '' : 'This order is not assigned to you' + (rec.master ? ' (master ' + rec.master + ')' : '') + '.';
+  if (isSample && r === 'patternmaster') return n && (rec.master || '').toString().trim() === n ? '' : 'This sample is not yours' + (rec.master ? ' (pattern master ' + rec.master + ')' : '') + '.';
+  return 'Only the master or tailor holding the piece (or the admin) can confirm this.';
+}
+// === R121 RECEIVED BACK END
+async function doEmbConfirmReceivedBack(params) {
+  const kind = (params.kind || '').toString();
+  if (kind !== 'mach' && kind !== 'hand') return { success: false, error: 'Invalid embroidery kind.' };
+  const role = (params.role || '').toString(), by = actorOf(params);
+  const isSample = params.sample === true || params.sample === 'true' || params.sample === 1 || params.sample === '1';
+  if (isSample) {
+    // samples: row = design_samples id + 1 (same as every other sample action); the Workstation only knows the code
+    const row = parseRow(params), code = (params.code || '').toString().trim();
+    const q = row ? `design_samples?id=eq.${row - 1}` : code ? `design_samples?code=eq.${encodeURIComponent(code)}&is_done=eq.false` : '';
+    if (!q) return { success: false, error: 'Invalid row.' };
+    const rows = await sbFetch('GET', q + '&select=id,code,tailor,master,is_done,mach_emb_person,mach_emb_status,hand_emb_person,hand_emb_status&limit=1');
+    const rec = rows && rows[0];
+    if (!rec) return { success: false, error: 'Sample not found.' };
+    const who = embReceivedBackWho(rec, role, params.authenticatedName, true);
+    if (who) return { success: false, error: who };
+    const plan = sampleReceivedBackPlan(kind, rec);
+    if (plan.error) return { success: false, error: plan.error };
+    if (plan.already) return { success: true, already: true, sample: true, kind, person: plan.person, row: rec.id + 1 };
+    await sbUpdate('design_samples', rec.id, { [kind === 'mach' ? 'mach_emb_status' : 'hand_emb_status']: plan.value });
+    // there is no sample timeline screen; the record still goes to order_events under SAMPLE-<code> (same key the Workstation uses for sample jobs)
+    try { logOrderEvent({ orderNo: SAMPLE_PREFIX + (rec.code || ''), sku: rec.code || '' }, 'embroidery', embReceivedBackText(kind, by) + ' — sample', by); } catch (e) {}
+    return { success: true, sample: true, kind, person: plan.person, value: plan.value, by, row: rec.id + 1 };
+  }
+  const row = parseRow(params);
+  if (!row) return { success: false, error: 'Invalid row.' };
+  const rec = await loadEmbRec(row);
+  if (!rec) return { success: false, error: 'Order not found.' };
+  const who = embReceivedBackWho(rec, role, params.authenticatedName, false);
+  if (who) return { success: false, error: who };
+  const plan = embReceivedBackPlan(kind, rec);
+  if (plan.error) return { success: false, error: plan.error };
+  const person = kind === 'mach' ? rec.mach_emb_person : rec.hand_emb_person;
+  if (plan.already) return { success: true, already: true, kind, code: plan.code, person };
+  await sbUpdate('orders', row - 2, { [plan.col]: plan.value });   // only this kind's status column; person / timers / the other kind untouched
+  pushShopifyUpdate(rec.order_no, (kind === 'hand' ? 'Hand' : 'Machine') + ' embroidery — confirmed received back by ' + by);
+  return { success: true, kind, code: plan.code, value: plan.value, person, by };
+}
+
+// ============================================================
 // EMBROIDERY WORKFLOW (hand + machine desks)
 // Stored as text in orders.hand_emb / orders.machine_emb — no new columns:
 //   NEED|<stamp>                         needs embroidery (set when the order is added)
@@ -4513,7 +4604,7 @@ async function assignMasterToLine(rec, master, extraPatch, mastersKnown) {
   const masters = mastersKnown || await getActiveStaffNames('master');
   if (masters.indexOf(master) === -1) return { success: false, error: 'Unknown master: ' + master };
   const blocked = masterBlockReason(rec);
-  if (blocked) return { success: false, error: blocked };
+  if (blocked) return { success: false, error: blocked, embBlocked: { kind: 'mach' } };   // Release 121: the screen offers "Already received back"
   await sbUpdate('orders', rec.id, Object.assign({}, extraPatch || {}, { master, master_assigned_at: new Date().toISOString(), master_work: null }));
   pushShopifyUpdate(rec.order_no, `In cutting — assigned to Master: ${master}`);
   notifyStaff('master', master, 'New order to cut', 'Order ' + rec.order_no + ' is assigned to you.');
@@ -4555,7 +4646,7 @@ async function doMasterStart(params) {
   if (c.w.st === 'PAUSE') return doMasterResume(params);
   if (c.w.st === 'DONE') return { success: false, error: 'Cutting is already finished for this order.' };
   if (c.rec.mach_emb_person === 'Abdullah' && ['NEED', 'RED', 'RCVD', 'WORK', 'PAUSE', 'DONE', 'GREEN'].indexOf(parseEmbValue(c.rec.machine_emb).code) !== -1) {
-    return { success: false, error: 'Abdullah must finish the machine embroidery and the admin must receive it first.' };
+    return { success: false, error: 'Abdullah must finish the machine embroidery and the admin must receive it first.', embBlocked: { kind: 'mach' } };   // Release 121
   }
   const w = await saveMw(c, { st: 'WORK', start: new Date().toISOString(), acc: 0, run: Date.now(), prev: Number(c.w.prev) || 0 });
   pushShopifyUpdate(c.rec.order_no, `Cutting started — Master ${c.rec.master}`);
@@ -4593,10 +4684,10 @@ async function doMasterResume(params) {
   if (c.w.st !== 'PAUSE') return { success: false, error: 'Nothing to resume.' };
   if (c.w.reason === ADMIN_STOP_REASON && (params.role || '') === 'master') return { success: false, error: 'The admin stopped this cutting — ask the admin to resume it.' };
   if (c.w.reason === MW_HAND_REASON && ['READY', 'RCVD', 'WORK', 'PAUSE', 'DONE', 'GREEN'].indexOf(parseEmbValue(c.rec.hand_emb).code) !== -1) {
-    return { success: false, error: 'The piece is with hand embroidery — receive it back first, then resume.' };
+    return { success: false, error: 'The piece is with hand embroidery — receive it back first, then resume.', embBlocked: { kind: 'hand' } };   // Release 121
   }
   if (c.w.reason === MW_MACH_REASON && MACH_WITH.indexOf(parseEmbValue(c.rec.machine_emb).code) !== -1) {
-    return { success: false, error: 'The piece is with Asif — receive it back first, then resume.' };
+    return { success: false, error: 'The piece is with Asif — receive it back first, then resume.', embBlocked: { kind: 'mach' } };   // Release 121
   }
   const w = await saveMw(c, Object.assign({}, c.w, { st: 'WORK', run: Date.now(), reason: '' }));
   return { success: true, work: w, master: c.rec.master };
@@ -4607,10 +4698,10 @@ async function doMasterFinish(params) {
   if (c.w.st !== 'WORK' && c.w.st !== 'PAUSE') return { success: false, error: 'Start cutting before finishing.' };
   if (c.w.reason === ADMIN_STOP_REASON && (params.role || '') === 'master') return { success: false, error: 'The admin stopped this cutting — ask the admin to resume it.' };
   if (['READY', 'RCVD', 'WORK', 'PAUSE', 'DONE', 'GREEN'].indexOf(parseEmbValue(c.rec.hand_emb).code) !== -1 && c.w.reason === MW_HAND_REASON) {
-    return { success: false, error: 'The piece is with hand embroidery — receive it back first.' };
+    return { success: false, error: 'The piece is with hand embroidery — receive it back first.', embBlocked: { kind: 'hand' } };   // Release 121
   }
   if (c.w.reason === MW_MACH_REASON && MACH_WITH.indexOf(parseEmbValue(c.rec.machine_emb).code) !== -1) {
-    return { success: false, error: 'The piece is with Asif — receive it back first.' };
+    return { success: false, error: 'The piece is with Asif — receive it back first.', embBlocked: { kind: 'mach' } };   // Release 121
   }
   const acc = (Number(c.w.acc) || 0) + (c.w.st === 'WORK' ? Math.max(0, Date.now() - Number(c.w.run || Date.now())) : 0);
   const w = await saveMw(c, Object.assign({}, c.w, { st: 'DONE', fin: new Date().toISOString(), acc, run: 0, reason: '' }));
@@ -4654,14 +4745,14 @@ async function doUpdateTailor(params) {
     }
     const mc = rec ? parseEmbValue(rec.machine_emb).code : '';
     if (rec && rec.mach_emb_person === 'Abdullah' && ['NEED', 'RED', 'RCVD', 'WORK', 'PAUSE', 'DONE', 'GREEN'].indexOf(mc) !== -1) {
-      return { success: false, error: 'Machine embroidery (Abdullah) must be finished and received by the admin first.' };
+      return { success: false, error: 'Machine embroidery (Abdullah) must be finished and received by the admin first.', embBlocked: { kind: 'mach' } };   // Release 121
     }
     if (rec && rec.mach_emb_person === 'Asif' && !rec.tailor && ['SENT', 'RCVD', 'WORK', 'PAUSE', 'DONE', 'GREEN'].indexOf(mc) !== -1) {
-      return { success: false, error: mc === 'DONE' || mc === 'GREEN' ? 'Receive the piece back from Asif first, then assign the tailor.' : 'Asif has this piece — wait until he finishes, then receive it.' };
+      return { success: false, error: mc === 'DONE' || mc === 'GREEN' ? 'Receive the piece back from Asif first, then assign the tailor.' : 'Asif has this piece — wait until he finishes, then receive it.', embBlocked: { kind: 'mach' } };   // Release 121
     }
     const hc = rec ? parseEmbValue(rec.hand_emb).code : '';
     if (['NEED', 'RED', 'READY', 'RCVD', 'WORK', 'PAUSE', 'DONE', 'GREEN'].indexOf(hc) !== -1) {
-      return { success: false, error: hc === 'DONE' || hc === 'GREEN' ? 'Receive the item from hand embroidery first, then assign the tailor.' : 'This order needs hand embroidery first — scan it as ready, then receive it back before assigning a tailor.' };
+      return { success: false, error: hc === 'DONE' || hc === 'GREEN' ? 'Receive the item from hand embroidery first, then assign the tailor.' : 'This order needs hand embroidery first — scan it as ready, then receive it back before assigning a tailor.', embBlocked: { kind: 'hand' } };   // Release 121
     }
   }
   await sbUpdate('orders', id, { tailor, tailor_assigned_at: new Date().toISOString(), rework_note: null });
@@ -4893,7 +4984,7 @@ async function doUpdateUrgent(params) {
 // DESIGN SAMPLES
 // ============================================================
 function buildSampleRowArray(rec, fabricsBySampleId) {
-  const row = new Array(41).fill('');
+  const row = new Array(42).fill('');   // Release 121: + [41] piece pay amount (indices 0-40 unchanged)
   if (!rec) return row;
 
   row[0] = rec.sr_no || '';
@@ -4929,6 +5020,7 @@ function buildSampleRowArray(rec, fabricsBySampleId) {
   row[38] = rec.pm_started_at || '';
   row[39] = rec.pm_ended_at || '';
   row[40] = rec.pm_work || '';
+  row[41] = piecePayFor(rec.type || 'Abaya', 1, true);   // Release 121: what the tailor is paid for this sample (amendment: samples 1.000 KD whatever the type)
   return row;
 }
 
@@ -5226,27 +5318,90 @@ async function doMarkSampleDone(params) {
   if (!row) return { success: false, error: 'Invalid row.' };
   const id = row - 1;
 
-  const rec = await sbFetch('GET', 'design_samples?id=eq.' + id + '&select=tailor,mach_emb_person,mach_emb_status,hand_emb_person,hand_emb_status');
+  const rec = await sbFetch('GET', 'design_samples?id=eq.' + id + '&select=code,type,master,fabric_color,tailor,is_done,mach_emb_person,mach_emb_status,hand_emb_person,hand_emb_status');   // Release 121: + type (pay amount); amendment: + code, master, fabric_color, is_done (pay counting)
   const s = rec && rec[0];
   if (!s || !s.tailor) {
     return { success: false, error: 'Cannot mark Done — no tailor has been assigned yet.' };
   }
+  // Release 121: embBlocked lets the screen offer "Already received back — embroidery done" (gate unchanged)
   if (s.mach_emb_person && !(s.mach_emb_status || '').startsWith('GREEN')) {
-    return { success: false, error: 'Cannot mark Done — still waiting on machine embroidery (' + s.mach_emb_person + ').' };
+    return { success: false, error: 'Cannot mark Done — still waiting on machine embroidery (' + s.mach_emb_person + ').', embBlocked: { kind: 'mach', person: s.mach_emb_person, sample: true, row } };
   }
   if (s.hand_emb_person && !(s.hand_emb_status || '').startsWith('GREEN')) {
-    return { success: false, error: 'Cannot mark Done — still waiting on hand embroidery (' + s.hand_emb_person + ').' };
+    return { success: false, error: 'Cannot mark Done — still waiting on hand embroidery (' + s.hand_emb_person + ').', embBlocked: { kind: 'hand', person: s.hand_emb_person, sample: true, row } };
   }
-  await sbUpdate('design_samples', id, { tailor_ended_at: new Date().toISOString(), is_done: true });
-  return { success: true };
+  const gt = s.type || 'Abaya';   // Release 121: same default as the Workstation sample flow
+  // Release 121 amendment: count the tailor's piece pay for this sample exactly once BEFORE marking it done. If the job write fails the
+  // request fails and the sample is NOT marked done (never "done but silently unpaid"); a retry finds the approved job and does not duplicate.
+  let paid;
+  try { paid = await sampleDonePayJob(s, gt); }
+  catch (e) { return { success: false, error: 'Could not record the piece pay for this sample, so it was NOT marked Done. Please try again. (' + ((e && e.message) || e) + ')' }; }
+  if (!s.is_done) {   // Release 121 amendment: idempotent - a second mark-done keeps the original tailor_ended_at
+    try { await sbUpdate('design_samples', id, { tailor_ended_at: new Date().toISOString(), is_done: true }); }
+    catch (e) { return { success: false, payCounted: true, error: 'The piece pay was recorded but the sample could not be marked Done. Please tap Mark Done again (it will not be paid twice).' }; }
+  }
+  const out = { success: true, piecePayAmount: piecePayFor(gt, 1, true), garmentType: gt };   // Release 121 amendment: sample rate
+  if (paid && paid.warning) out.payWarning = paid.warning;
+  return out;
 }
+
+// Release 121 amendment (Automation #19b): the Workstation job that makes a sample count in doAtelierPiecePay (approved, approved_by 'sample').
+// === R121 SAMPLE DONE PAY START
+// 1. an approved job for SAMPLE-<code> + this tailor already exists -> nothing (no duplicate);
+// 2. else an active job exists -> approve it exactly like Workstation Finish (time = accum + running time); any extra active duplicate of
+//    the same sample/tailor is cancelled (kept as history, never paid) so it cannot be finished and paid a second time;
+// 3. else -> insert an approved job (qty 1, duration 0, the sample's type or 'Abaya'), shaped like doAtelierStartJob's insert.
+// Throws if a write fails (doMarkSampleDone then refuses to mark the sample done).
+async function sampleDonePayJob(s, gt) {
+  if (!s.code) return { warning: 'This sample has no code, so its piece pay could not be recorded — tell the admin.' };
+  const orderNo = SAMPLE_PREFIX + s.code, tailor = s.tailor;
+  const jobs = (await sbFetch('GET', `atelier_jobs?order_no=eq.${encodeURIComponent(orderNo)}&tailor=eq.${encodeURIComponent(tailor)}&status=in.(active,approved)&select=*&order=start_at.asc`)) || [];
+  const approved = jobs.find(j => j.status === 'approved');
+  if (approved) return { counted: 'already', jobId: approved.id };
+  const active = jobs.filter(j => j.status === 'active');
+  const now = new Date().toISOString();
+  if (active.length) {
+    const job = active.find(j => j.run_since) || active[active.length - 1];   // the running one, else the latest started
+    const accum = Number(job.accum_ms || 0) + (job.run_since ? Math.max(0, Date.now() - new Date(job.run_since).getTime()) : 0);
+    await atelierUpdateJobWithReason(job.id, { accum_ms: accum, run_since: null, status: 'approved', end_at: now, duration_ms: accum, pause_reason: null, approved_at: now, approved_by: 'sample', pay_amount: null });
+    for (const d of active) if (d.id !== job.id) await sbUpdate('atelier_jobs', d.id, { status: 'cancelled', run_since: null, pay_amount: 0 });
+    return { counted: 'approved', jobId: job.id };
+  }
+  let standardMin = 0;
+  try { standardMin = Number(await getStandardMinutes(s.code, gt)) || 0; } catch (e) { standardMin = 0; }   // never fails the request
+  const job = await sbInsertOne('atelier_jobs', {
+    tailor, order_no: orderNo, sku: s.code, model: atelierModelFromSku(s.code), garment_type: gt, qty: 1,
+    master: s.master || null, urgent: false, notes: 'Design sample' + (s.fabric_color ? ' · ' + s.fabric_color : '') + ' · marked done (no Workstation timer)', manual: false,
+    status: 'approved', standard_min: standardMin, start_at: now, run_since: null, accum_ms: 0, end_at: now, duration_ms: 0,
+    approved_at: now, approved_by: 'sample', pay_amount: null
+  });
+  if (!job || job.id == null) throw new Error('job not saved');
+  return { counted: 'created', jobId: job.id };
+}
+// Undo: every approved job for SAMPLE-<code> + this tailor goes back to "in progress, paused" (status active, run_since null, approved /
+// end / duration cleared, accum_ms kept) so an undone sample is not paid; the tailor finishes it again (Workstation Finish or Mark Done)
+// and it is counted once then. Nothing is deleted (job history kept). Returns how many jobs were reopened. Throws if a write fails.
+async function sampleUndoPayJob(s) {
+  if (!s || !s.code || !s.tailor) return 0;
+  const jobs = (await sbFetch('GET', `atelier_jobs?order_no=eq.${encodeURIComponent(SAMPLE_PREFIX + s.code)}&tailor=eq.${encodeURIComponent(s.tailor)}&status=eq.approved&select=id`)) || [];
+  for (const j of jobs) await sbUpdate('atelier_jobs', j.id, { status: 'active', run_since: null, approved_at: null, approved_by: null, end_at: null, duration_ms: null, pause_reason: null });
+  return jobs.length;
+}
+// === R121 SAMPLE DONE PAY END
 
 async function doUndoSampleDone(params) {
   // Admin-only escape hatch, same idea as undoMarkDone for orders.
   const row = parseRow(params);
   if (!row) return { success: false, error: 'Invalid row.' };
+  // Release 121 amendment: un-count the piece pay FIRST - if that fails, nothing changes (the sample stays done and paid, consistent)
+  // and the admin gets a clear error; an undone sample is never left paid.
+  let reopened = 0;
+  try {
+    const rec = await sbFetch('GET', `design_samples?id=eq.${row - 1}&select=code,tailor&limit=1`);
+    reopened = await sampleUndoPayJob(rec && rec[0]);
+  } catch (e) { return { success: false, error: 'Could not undo the piece pay for this sample, so it is still Done. Please try again. (' + ((e && e.message) || e) + ')' }; }
   await sbUpdate('design_samples', row - 1, { is_done: false, tailor_ended_at: null });
-  return { success: true };
+  return { success: true, jobsReopened: reopened };   // Release 121 amendment
 }
 
 async function doDeleteSample(params) {
@@ -5433,6 +5588,7 @@ async function doAtelierMyOrders(params) {
       const gt = sm.type || 'Abaya';
       lines.push({ orderNo: oNo, sku, model: sm.code, productTitle: '🧵 Sample · ' + (sm.name || sm.code), productType: 'Sample', tags: [],
         garmentType: gt, qty: 1, master: sm.master || null, urgent: false, urgentDueDate: null, isSample: true,
+        piecePayAmount: piecePayFor(gt, 1, true), piecePayRate: piecePayRate(gt, true),   // Release 121: shown on the sample line card (amendment: sample rate)
         notes: 'Design sample' + (sm.fabric_color ? ' · ' + sm.fabric_color : ''), createdAt: sm.created_at, standardMinutes: await getStandardMinutes(sm.code, gt) });
     }
   } catch (e) { /* samples table unavailable — orders still listed */ }
@@ -5645,11 +5801,13 @@ async function doAtelierFinishJob(params) {
     const code = job.order_no.slice(SAMPLE_PREFIX.length);
     const sr = await sbFetch('GET', `design_samples?code=eq.${encodeURIComponent(code)}&is_done=eq.false&select=id,mach_emb_person,mach_emb_status,hand_emb_person,hand_emb_status&limit=1`);
     const sm = sr && sr[0];
-    if (sm && sm.mach_emb_person && !(sm.mach_emb_status || '').startsWith('GREEN')) return { success: false, error: 'Still waiting on machine embroidery (' + sm.mach_emb_person + ') — pause instead, finish when it is back.' };
-    if (sm && sm.hand_emb_person && !(sm.hand_emb_status || '').startsWith('GREEN')) return { success: false, error: 'Still waiting on hand embroidery (' + sm.hand_emb_person + ') — pause instead, finish when it is back.' };
+    // Release 121: embBlocked lets the Workstation offer "Already received back — embroidery done" (gate unchanged)
+    if (sm && sm.mach_emb_person && !(sm.mach_emb_status || '').startsWith('GREEN')) return { success: false, error: 'Still waiting on machine embroidery (' + sm.mach_emb_person + ') — pause instead, finish when it is back.', embBlocked: { kind: 'mach', person: sm.mach_emb_person, sample: true, row: sm.id + 1 } };
+    if (sm && sm.hand_emb_person && !(sm.hand_emb_status || '').startsWith('GREEN')) return { success: false, error: 'Still waiting on hand embroidery (' + sm.hand_emb_person + ') — pause instead, finish when it is back.', embBlocked: { kind: 'hand', person: sm.hand_emb_person, sample: true, row: sm.id + 1 } };
     await atelierUpdateJobWithReason(job.id, { accum_ms: accum, run_since: null, status: 'approved', end_at: now, duration_ms: accum, pause_reason: null, approved_at: now, approved_by: 'sample', pay_amount: null });
     if (sm) { try { await sbUpdate('design_samples', sm.id, { tailor_ended_at: now, is_done: true }); } catch (e) {} }
-    return { success: true, sample: true };
+    // Release 121: the amount this finished sample counts for in the piece-pay report (display only; accounting unchanged)
+    return { success: true, sample: true, piecePayAmount: piecePayFor(job.garment_type, job.qty, true), garmentType: job.garment_type || '' };   // Release 121 amendment: sample rate
   }
   await atelierUpdateJobWithReason(job.id, { accum_ms: accum, run_since: null, status: 'pending', end_at: now, duration_ms: accum, pause_reason: null });
   try { // drop any other stale in-progress job for the same line
@@ -5741,7 +5899,8 @@ function formatAtelierJob(j) {
     approvedAt: j.approved_at, reworkAt: j.rework_at,
     rejectReason: j.reject_reason || null, rejectedBy: j.rejected_by || null,
     fabricIssueType: j.fabric_issue_type || null,
-    pauseReason: j.pause_reason || null
+    pauseReason: j.pause_reason || null,
+    piecePayAmount: isSampleJob(j) ? piecePayFor(j.garment_type, j.qty, true) : null   // Release 121: samples only (order pay goes through QC approval); amendment: sample rate
   };
 }
 
@@ -5767,10 +5926,20 @@ async function doAtelierMyToday(params) {
     if (j.status === 'approved') earnedApproved += Number(j.pay_amount || 0);
     if (j.status === 'pending') earnedPending += Number(j.pay_amount || 0);
   });
+  // Release 121: active sample jobs carry the sample's embroidery state, so the job card can say "waiting on machine embroidery (Asif)" and
+  // offer "Already received back" BEFORE the tailor taps Finish (the Finish gate itself is unchanged).
+  const out = activeJobs.map(formatAtelierJob);
+  try {
+    const codes = activeJobs.filter(isSampleJob).map(j => j.order_no.slice(SAMPLE_PREFIX.length)).filter(Boolean);
+    if (codes.length) {
+      const sm = (await sbFetch('GET', `design_samples?code=in.(${codes.map(c => '"' + encodeURIComponent(c) + '"').join(',')})&is_done=eq.false&select=id,code,mach_emb_person,mach_emb_status,hand_emb_person,hand_emb_status`)) || [];
+      out.forEach(j => { const s = sm.find(x => SAMPLE_PREFIX + x.code === j.orderNo); if (s) j.sampleEmb = { row: s.id + 1, machPerson: s.mach_emb_person || '', machStatus: s.mach_emb_status || '', handPerson: s.hand_emb_person || '', handStatus: s.hand_emb_status || '' }; });
+    }
+  } catch (e) { /* non-fatal: the card just shows no embroidery note */ }
   return {
     success: true, pieces, minutesWorked: Math.round(minutesWorked),
     earnedApproved: +earnedApproved.toFixed(3), earnedPending: +earnedPending.toFixed(3),
-    activeJobs: activeJobs.map(formatAtelierJob)
+    activeJobs: out   // Release 121: + sampleEmb / piecePayAmount on sample jobs
   };
 }
 
@@ -6229,7 +6398,7 @@ async function doAtelierLiveJobs() {
       garmentType: j.garment_type, startAt: j.start_at,
       accumMs: Number(j.accum_ms || 0), runSince: j.run_since || null,
       pauseReason: j.pause_reason || null, manual: !!j.manual,
-      machineStopped: stopped.has(j.tailor)
+      machineStopped: stopped.has(j.tailor) && !j.run_since   // Release 121: a running timer is Working even while a mechanic call is open
     }))
   };
 }
@@ -6359,7 +6528,20 @@ async function doAtelierSetTypeDefault(params) {
 // ---- Payroll (monthly) ----
 // Release 94: piece pay for a date range - every QC-approved piece + every finished sample
 // (sample jobs are approved when the tailor finishes). Abaya = 1.500 KD per piece, everything else 1.000 KD.
-const PIECE_RATE_ABAYA = 1.5, PIECE_RATE_OTHER = 1;
+// Release 121 amendment: samples (any type) 1.000 KD; sample jobs are also approved when the sample is marked done (doMarkSampleDone).
+// Release 121 (Automation #19): ONE place for the piece rate / amount - the payroll report, the tailor's sample screens (scan, line
+// card, job card, finish / mark-done toasts) and getSamples row[41] all use piecePayFor, so a screen can never disagree with the report.
+// Rule (Release 121 amendment, Zeeshan 2026-12-22 "the rate for the samples to be one kd"): every SAMPLE = 1.000 KD per piece whatever its
+// type (Abaya included); ORDER pieces unchanged since Release 94: garment type containing "abaya" (any case) = 1.500 KD, everything else
+// (incl. blank) = 1.000 KD; x qty. Sample-ness is an explicit input (isSample, from the SAMPLE- order_no / the sample flow), never guessed
+// from the garment type; only isSample === true selects the sample rate.
+// === R121 PIECE PAY START
+const PIECE_RATE_ABAYA = 1.5, PIECE_RATE_OTHER = 1, PIECE_RATE_SAMPLE = 1;   // Release 121 amendment: + PIECE_RATE_SAMPLE
+const PIECE_RATES_TEXT = 'Abaya orders 1.500 KD, everything else incl. samples 1.000 KD';   // Release 121 amendment: report wording
+const isAbayaType = g => /abaya/i.test(String(g || ''));
+function piecePayRate(garmentType, isSample) { return isSample === true ? PIECE_RATE_SAMPLE : isAbayaType(garmentType) ? PIECE_RATE_ABAYA : PIECE_RATE_OTHER; }
+function piecePayFor(garmentType, qty, isSample) { const q = Number(qty) || 1; return +(q * piecePayRate(garmentType, isSample)).toFixed(3); }   // never NaN / blank
+// === R121 PIECE PAY END
 async function doAtelierPiecePay(params) {
   const ok = d => /^\d{4}-\d{2}-\d{2}$/.test(String(d || ''));
   const kwToday = new Date(Date.now() + 3 * 3600000).toISOString().slice(0, 10);
@@ -6372,17 +6554,19 @@ async function doAtelierPiecePay(params) {
       (tailor ? `&tailor=eq.${encodeURIComponent(tailor)}` : '') + `&select=id,tailor,order_no,sku,garment_type,qty,approved_at,approved_by&order=approved_at.asc&limit=1000&offset=${offset}`)) || [];
     all.push(...page); if (page.length < 1000) break; offset += 1000;
   }
-  const isAbaya = g => /abaya/i.test(String(g || ''));
+  const isAbaya = isAbayaType;   // Release 121: shared helper (same regex)
   const byT = {}, pieces = [];
   all.forEach(j => {
-    const qty = Number(j.qty) || 1, sample = isSampleJob(j), ab = isAbaya(j.garment_type), rate = ab ? PIECE_RATE_ABAYA : PIECE_RATE_OTHER;
+    // Release 121 amendment: samples pay PIECE_RATE_SAMPLE whatever their type, so the "Abaya" column counts Abaya ORDER pieces only
+    // (the ones paid 1.500 KD) and samples of any type go to "other" (1.000 KD) - columns x rates always add up to the pay.
+    const qty = Number(j.qty) || 1, sample = isSampleJob(j), ab = !sample && isAbaya(j.garment_type), rate = piecePayRate(j.garment_type, sample);
     const b = byT[j.tailor] || (byT[j.tailor] = { tailor: j.tailor, abaya: 0, other: 0, samples: 0, pieces: 0, pay: 0 });
     if (ab) b.abaya += qty; else b.other += qty; if (sample) b.samples += qty; b.pieces += qty; b.pay += qty * rate;
-    if (tailor) pieces.push({ orderNo: j.order_no, sku: j.sku, garmentType: j.garment_type || '', qty, sample, rate, amount: +(qty * rate).toFixed(3), approvedAt: j.approved_at });
+    if (tailor) pieces.push({ orderNo: j.order_no, sku: j.sku, garmentType: j.garment_type || '', qty, sample, rate, amount: piecePayFor(j.garment_type, qty, sample), approvedAt: j.approved_at });
   });
   const rows = Object.values(byT).map(b => Object.assign(b, { pay: +b.pay.toFixed(3) })).sort((a, b) => b.pay - a.pay || a.tailor.localeCompare(b.tailor));
   const total = rows.reduce((a, r) => ({ pieces: a.pieces + r.pieces, pay: +(a.pay + r.pay).toFixed(3) }), { pieces: 0, pay: 0 });
-  return { success: true, from, to, tailor, rates: { abaya: PIECE_RATE_ABAYA, other: PIECE_RATE_OTHER }, rows, total, pieces };
+  return { success: true, from, to, tailor, rates: { abaya: PIECE_RATE_ABAYA, other: PIECE_RATE_OTHER, sample: PIECE_RATE_SAMPLE }, ratesText: PIECE_RATES_TEXT, rows, total, pieces };   // Release 121 amendment: + sample rate / wording
 }
 
 async function doAtelierPayrollReport() {
