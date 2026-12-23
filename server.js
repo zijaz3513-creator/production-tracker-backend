@@ -6380,6 +6380,93 @@ async function doAtelierTeamToday() {
   return { success: true, team: Object.values(byTailor).map(b => Object.assign({}, b, { minutes: Math.round(b.minutes) })) };
 }
 
+// === R122 EXPECTED START
+// Release 122 (Automation #20): expected stitching time on the admin live tailor views (Live report — Tailors + Insight live timers).
+// Zeeshan: "based on the SKU's average / fastest / slowest, show whether the tailor is on track, took longer or finished quicker".
+// Read-only, no schema change. History = finished stitching attempts (pending / approved / rework, duration_ms set) that ended in the
+// last EXP_WINDOW_DAYS days, summed into pieces by order_no + sku + tailor exactly like the By Time report (btCompute: a rework attempt
+// adds to its piece). Per-piece time = piece duration / qty (qty from the job rows, default 1); pieces under 10 minutes per piece are
+// ignored (same BT_MIN rule; also drops the zero-duration mark-done sample jobs). Samples (SAMPLE- order numbers) and customer orders are
+// kept apart: sample history never sets an order's expectation and vice versa.
+// Basis for a live job, in order: same SKU (trimmed, case-insensitive) -> same model -> standard time (standard_min of the job, else
+// getStandardMinutes) with fast = slow = avg and pieces 0. The numbers are scaled by the live job's qty. Never fabricated.
+// Cache: the stats are rebuilt at most every EXP_CACHE_MS (5 min) for everyone (nothing user-specific), so a piece finished in the
+// last 5 minutes may not be counted yet. A failed history query is remembered for EXP_FAIL_MS (1 min, no hammering) and the live view
+// falls back to the standard basis - the live view never breaks because the stats failed.
+const EXP_WINDOW_DAYS = 90, EXP_MIN_PIECE_MS = 10 * 60000, EXP_CACHE_MS = 5 * 60000, EXP_FAIL_MS = 60000, EXP_PAGE = 1000, EXP_MAX_PAGES = 20;
+const expKey = s => (s == null ? '' : String(s)).trim().toUpperCase();
+let expCache = null;   // { at, stats } (stats null = the last query failed)
+let expInflight = null;
+// rows: finished attempts { tailor, order_no, sku, model, qty, status, duration_ms } -> { sku: {key: {n,sum,min,max}}, model: {...} }
+function expBuildStats(rows) {
+  const pieces = new Map();
+  (rows || []).forEach(r => {
+    if (!r || !r.tailor || r.status === 'active') return;   // the live (active) job itself never counts toward its own expectation
+    if (!['pending', 'approved', 'rework'].includes(r.status)) return;
+    const d = Number(r.duration_ms);
+    if (!(d > 0)) return;
+    const k = (r.order_no || '') + '|' + (r.sku || '') + '|' + r.tailor;
+    let p = pieces.get(k);
+    if (!p) pieces.set(k, p = { sample: isSampleJob(r), sku: expKey(r.sku), model: expKey(r.model || atelierModelFromSku(r.sku)), d: 0, qty: 1 });
+    p.d += d;
+    const q = Number(r.qty);
+    if (q > 1) p.qty = Math.max(p.qty, q);
+  });
+  const stats = { sku: {}, model: {} };
+  const add = (bucket, key, v) => { const s = bucket[key] || (bucket[key] = { n: 0, sum: 0, min: Infinity, max: 0 }); s.n++; s.sum += v; s.min = Math.min(s.min, v); s.max = Math.max(s.max, v); };
+  pieces.forEach(p => {
+    const per = p.d / p.qty;
+    if (per < EXP_MIN_PIECE_MS) return;
+    const pre = p.sample ? 'S|' : 'O|';
+    if (p.sku) add(stats.sku, pre + p.sku, per);
+    if (p.model) add(stats.model, pre + p.model, per);
+  });
+  return stats;
+}
+async function expFetchHistory(nowMs) {
+  const since = new Date(nowMs - EXP_WINDOW_DAYS * 86400000).toISOString();
+  const rows = [];
+  for (let page = 0; page < EXP_MAX_PAGES; page++) {
+    const chunk = (await sbFetch('GET',
+      `atelier_jobs?status=in.(pending,approved,rework)&duration_ms=not.is.null&end_at=gte.${encodeURIComponent(since)}` +
+      `&select=tailor,order_no,sku,model,qty,status,duration_ms&order=id.asc&limit=${EXP_PAGE}&offset=${page * EXP_PAGE}`)) || [];
+    chunk.forEach(r => rows.push(r));
+    if (chunk.length < EXP_PAGE) break;
+  }
+  return rows;
+}
+async function expGetStats() {
+  const now = Date.now();
+  if (expCache && now - expCache.at < (expCache.stats ? EXP_CACHE_MS : EXP_FAIL_MS)) return expCache.stats;
+  if (!expInflight) {
+    expInflight = (async () => {
+      try { const stats = expBuildStats(await expFetchHistory(now)); expCache = { at: now, stats }; }
+      catch (e) { console.error('Release 122 expected-time history failed:', e && e.message); expCache = { at: now, stats: null }; }
+      finally { expInflight = null; }
+      return expCache.stats;
+    })();
+  }
+  return expInflight;
+}
+// expected for ONE live job (already scaled by its qty), or null when nothing is known
+async function expForJob(j, stats) {
+  const qty = Number(j.qty) > 0 ? Number(j.qty) : 1;
+  const pre = isSampleJob(j) ? 'S|' : 'O|';
+  const sku = expKey(j.sku), model = expKey(j.model || atelierModelFromSku(j.sku));
+  const hit = stats && ((sku && stats.sku[pre + sku] && { s: stats.sku[pre + sku], basis: 'sku' }) || (model && stats.model[pre + model] && { s: stats.model[pre + model], basis: 'model' }));
+  if (hit && hit.s.n >= 1) {
+    return { avgMs: Math.round(hit.s.sum / hit.s.n * qty), fastMs: Math.round(hit.s.min * qty), slowMs: Math.round(hit.s.max * qty), pieces: hit.s.n, basis: hit.basis };
+  }
+  let min = Number(j.standard_min);
+  if (!(min > 0)) {
+    try { min = Number(await getStandardMinutes(model, j.garment_type)) * qty; } catch (e) { min = 0; }   // never fails the live view
+  }
+  if (!(min > 0)) return null;
+  const ms = Math.round(min * 60000);
+  return { avgMs: ms, fastMs: ms, slowMs: ms, pieces: 0, basis: 'standard' };
+}
+// === R122 EXPECTED END
+
 // ---- Live floor view: every job currently in progress in the tailor portal ----
 // Read-only. Returns the raw timer state (accum_ms + run_since) plus the
 // server clock, so the browser can tick each timer every second on its own
@@ -6390,16 +6477,24 @@ async function doAtelierLiveJobs() {
     sbFetch('GET', 'atelier_calls?open=eq.true&select=tailor')
   ]);
   const stopped = new Set((openCalls || []).map(c => c.tailor));
+  // Release 122: expected stitching time per live job (see R122 EXPECTED). A stats failure only drops to the standard basis.
+  let stats = null;
+  if ((jobs || []).length) { try { stats = await expGetStats(); } catch (e) { stats = null; } }
+  const out = await Promise.all((jobs || []).map(async j => ({
+    id: j.id, tailor: j.tailor, orderNo: j.order_no, sku: j.sku,
+    garmentType: j.garment_type, startAt: j.start_at,
+    accumMs: Number(j.accum_ms || 0), runSince: j.run_since || null,
+    pauseReason: j.pause_reason || null, manual: !!j.manual,
+    machineStopped: stopped.has(j.tailor) && !j.run_since,   // Release 121: a running timer is Working even while a mechanic call is open
+    // Release 122: + model, qty, standardMinutes, expected { avgMs, fastMs, slowMs, pieces, basis: 'sku' | 'model' | 'standard' } or null
+    model: j.model || atelierModelFromSku(j.sku), qty: Number(j.qty) > 0 ? Number(j.qty) : 1,
+    standardMinutes: j.standard_min != null ? Number(j.standard_min) : null,
+    expected: await expForJob(j, stats).catch(() => null)
+  })));
   return {
     success: true,
     now: Date.now(),
-    jobs: (jobs || []).map(j => ({
-      id: j.id, tailor: j.tailor, orderNo: j.order_no, sku: j.sku,
-      garmentType: j.garment_type, startAt: j.start_at,
-      accumMs: Number(j.accum_ms || 0), runSince: j.run_since || null,
-      pauseReason: j.pause_reason || null, manual: !!j.manual,
-      machineStopped: stopped.has(j.tailor) && !j.run_since   // Release 121: a running timer is Working even while a mechanic call is open
-    }))
+    jobs: out   // Release 122: Release 121 fields + model, qty, standardMinutes, expected
   };
 }
 
