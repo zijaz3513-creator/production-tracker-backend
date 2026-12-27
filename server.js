@@ -1636,6 +1636,12 @@ async function slipAssign(s, rec, masters) {
 async function doGetSkuImages(params) {
   const sku = (params.sku || '').toString().trim().toUpperCase();
   if (!sku) return { success: false, error: 'No SKU.' };
+  const { used, rows } = await skuImagePost(sku);   // Release 128 (Automation #31): matching moved to a shared helper, same result
+  return { success: true, sku, matched: used, images: rows.map(r => ({ id: r.id, caption: r.caption || '' })), configured: !!TG_TOKEN };
+}
+// Release 128 (Automation #31): the base-SKU matching + newest-post rule of getSkuImages, shared with inventorySkuImage.
+// sku = already trimmed + upper-cased. Returns { used, rows } - rows = the newest post (album or single photo), [] when nothing matched.
+async function skuImagePost(sku) {
   // Orders may carry a variant SKU like "879-XXL-60" while Telegram has the base "879".
   // Try the full SKU first, then progressively shorter prefixes (879-XXL, 879).
   const parts = sku.split(/[-_\s\/]+/).filter(Boolean);
@@ -1652,7 +1658,7 @@ async function doGetSkuImages(params) {
       break;
     }
   }
-  return { success: true, sku, matched: used, images: rows.map(r => ({ id: r.id, caption: r.caption || '' })), configured: !!TG_TOKEN };
+  return { used, rows };
 }
 const skuImgCache = new Map();
 async function doGetSkuImage(params) {
@@ -1672,6 +1678,29 @@ async function doGetSkuImage(params) {
   if (skuImgCache.size > 200) skuImgCache.delete(skuImgCache.keys().next().value);
   skuImgCache.set(id, dataUrl);
   return { success: true, dataUrl };
+}
+// Release 128 (Automation #31): ONE photo for the Inventory app's Count stock screen, called server-to-server by its PHP API.
+// Gated ONLY by the shared secret INVENTORY_IMAGE_KEY (Render env) sent in the x-inventory-key header, compared in constant time.
+// Env unset or wrong / missing key -> refused, nothing else revealed. No role, no session: this action is NOT in ROLE_PERMISSIONS or
+// routeAction, so the key opens this one action and nothing else, and every other action's checks are unchanged.
+function inventoryKeyOk(req) {
+  const want = process.env.INVENTORY_IMAGE_KEY || '';
+  const got = ((req && req.headers && req.headers['x-inventory-key']) || '').toString();
+  if (!want || !got) return false;
+  const a = crypto.createHash('sha256').update(got).digest(), b = crypto.createHash('sha256').update(want).digest();
+  return crypto.timingSafeEqual(a, b);
+}
+async function doInventorySkuImage(req, params) {
+  if (!inventoryKeyOk(req)) return { success: false, error: 'Not allowed.' };
+  const sku = ((params && params.sku) || '').toString().trim().toUpperCase().slice(0, 80);
+  if (!sku) return { success: false, error: 'No SKU.' };
+  try {
+    const { used, rows } = await skuImagePost(sku);   // same base-SKU matching + newest post as the tracker's getSkuImages
+    if (!rows.length) return { success: true, found: false };
+    const img = await doGetSkuImage({ id: rows[0].id });   // first photo of the newest post, same Telegram download + cache
+    if (!img || !img.success || !img.dataUrl) return { success: true, found: false };
+    return { success: true, found: true, matchedSku: used, source: 'telegram', dataUrl: img.dataUrl };
+  } catch (e) { console.error('inventorySkuImage', e && e.message); return { success: false, error: 'Image lookup failed.' }; }
 }
 
 
@@ -2106,6 +2135,10 @@ app.all('/api', async (req, res) => {
     }
     if (action === 'atelierTailorLogin') {
       return res.json(await doAtelierTailorLogin(params));
+    }
+    if (action === 'inventorySkuImage') {
+      // Release 128 (Automation #31): Inventory app server-to-server, shared-secret header only (see doInventorySkuImage)
+      return res.json(await doInventorySkuImage(req, params));
     }
 
     // API key auth — for external tools/integrations (Claude, scripts,
