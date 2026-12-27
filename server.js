@@ -319,7 +319,7 @@ const ROLE_PERMISSIONS = {
   handemb: ['getOrders', 'getOrder', 'getOrderByOrderNo', 'getOrderTimeline', 'orderNotesList', 'getSamples', 'receiveSampleEmb', 'embReceive', 'embAssignWorker', 'embStart', 'embPause', 'embResume', 'embFinish', 'embReturn', 'handPartsList', 'handPartStart', 'handPartPause', 'handPartResume', 'handPartFinish', 'handSplit', 'handPartAdd', 'handPartReassign', 'handPartRemove'],
   driver: ['getOrder', 'getOrderByOrderNo', 'driverList', 'driverPickup'],
   machemb: ['getOrders', 'getOrder', 'getOrderByOrderNo', 'getOrderTimeline', 'orderNotesList', 'getSamples', 'receiveSampleEmb', 'embReceive', 'embReceiveBatch', 'embBatch', 'abdBatches', 'embStart', 'embPause', 'embResume', 'embFinish', 'embReturn'],
-  designer: ['getSamples', 'addSample'],
+  designer: ['getSamples', 'addSample', 'getSampleRefImage', 'setSampleRefImage'],   // Release 129 (Automation #32): + reference picture view / add-replace-remove (own samples only, checked server-side)
   patternmaster: ['getSamples', 'assignSampleTailor', 'startSamplePattern', 'samplePmPause', 'samplePmResume', 'samplePmFinish', 'embConfirmReceivedBack'],   // Release 121: + embConfirmReceivedBack (own samples only)
   samplemachemb: ['getSamples', 'receiveSampleEmb'],
   samplehandemb: ['getSamples', 'receiveSampleEmb'],
@@ -2177,7 +2177,8 @@ function checkPermission(action, role) {
   if (!action) return { success: false, error: 'Missing action.' };
   if (!role) return { success: false, error: 'Missing role — please log in again.' };
   if (action === 'pushInfo' || action === 'pushSubscribe' || action === 'pushUnsubscribe') return null;
-  if (action === 'getOrders' || action === 'getFabricInventory' || action === 'skuFabrics' || action === 'rmdStock' || action === 'rmdWhere' || action === 'getSamples' || action === 'getSkuImages' || action === 'getSkuImage') return role === 'driver' ? { success: false, error: 'Not allowed.' } : null;
+  if (action === 'getOrders' || action === 'getFabricInventory' || action === 'skuFabrics' || action === 'rmdStock' || action === 'rmdWhere' || action === 'getSamples' || action === 'getSkuImages' || action === 'getSkuImage' || action === 'getSampleRefImage') return role === 'driver' ? { success: false, error: 'Not allowed.' } : null;
+  // Release 129 (Automation #32): getSampleRefImage = same gate as getSamples / getSkuImages (every role but driver); setSampleRefImage = designer (list) + admin
   if (role === 'admin') return null;
 
   const allowed = ROLE_PERMISSIONS[role];
@@ -2412,6 +2413,8 @@ async function routeActionInner(action, params) {
     case 'updateUrgent': return doUpdateUrgent(params);
     case 'getSamples': return doGetSamples();
     case 'addSample': return doAddSample(params);
+    case 'getSampleRefImage': return doGetSampleRefImage(params);   // Release 129 (Automation #32)
+    case 'setSampleRefImage': return doSetSampleRefImage(params);   // Release 129 (Automation #32)
     case 'assignSampleTailor': return doAssignSampleTailor(params);
     case 'assignSampleMaster': return doAssignSampleMaster(params);
     case 'sendSampleEmb': return doSendSampleEmb(params);
@@ -5105,7 +5108,7 @@ async function doUpdateUrgent(params) {
 // DESIGN SAMPLES
 // ============================================================
 function buildSampleRowArray(rec, fabricsBySampleId) {
-  const row = new Array(42).fill('');   // Release 121: + [41] piece pay amount (indices 0-40 unchanged)
+  const row = new Array(43).fill('');   // Release 121: + [41] piece pay amount (indices 0-40 unchanged) · Release 129 (Automation #32): + [42] reference picture flag (0-41 unchanged)
   if (!rec) return row;
 
   row[0] = rec.sr_no || '';
@@ -5142,11 +5145,13 @@ function buildSampleRowArray(rec, fabricsBySampleId) {
   row[39] = rec.pm_ended_at || '';
   row[40] = rec.pm_work || '';
   row[41] = piecePayFor(rec.type || 'Abaya', 1, true);   // Release 121: what the tailor is paid for this sample (Release 127: Bisht sample 1.500, other samples 1.000)
+  row[42] = (rec.has_ref_image || rec.ref_image) ? 'Yes' : '';   // Release 129 (Automation #32): 'Yes' = a reference picture exists - the FLAG only, never the picture (getSampleRefImage fetches it)
   return row;
 }
 
 async function doGetSamples() {
-  const records = await sbSelectAll('design_samples', 'id');
+  const records = await sampleListRecords();   // Release 129 (Automation #32): every column the list uses, never ref_image (was sbSelectAll select=*)
+  const refIds = await sampleRefImageIds();     // Release 129 (Automation #32): ids that have a reference picture (id only, cheap)
   const fabricRows = await sbSelectAll('sample_fabrics', 'id');
 
   const fabricsBySampleId = {};
@@ -5158,6 +5163,8 @@ async function doGetSamples() {
   const byId = {};
   let maxId = 0;
   records.forEach(rec => {
+    if (rec.ref_image || refIds.has(rec.id)) rec.has_ref_image = true;   // Release 129 (Automation #32): flag only -
+    delete rec.ref_image;                                                // the picture itself never travels with the polled list
     byId[rec.id] = rec;
     if (rec.id > maxId) maxId = rec.id;
   });
@@ -5167,6 +5174,91 @@ async function doGetSamples() {
     data.push(buildSampleRowArray(byId[id], fabricsBySampleId));
   }
   return { success: true, data };
+}
+
+// ============================================================
+// Release 129 (Automation #32): REFERENCE PICTURE on a design sample.
+// Stored as a data URL in design_samples.ref_image (text). Until Zeeshan runs
+//   alter table design_samples add column if not exists ref_image text;
+// everything degrades like the pleats column: the sample still saves, the picture is simply not stored, and the
+// response says refImageSaved:false so the screen can warn. After the column exists it works with no new deploy.
+// getSamples (polled) NEVER carries the picture - only row[42] = 'Yes'; the picture is fetched on demand by getSampleRefImage.
+// ============================================================
+const REF_IMAGE_MAX_BYTES = 1.5 * 1024 * 1024;   // decoded size cap; the tracker compresses to ~1600px JPEG (a few hundred KB) before upload
+// Columns the sample list uses (buildSampleRowArray) - add a column here if buildSampleRowArray starts reading a new one.
+const SAMPLE_LIST_COLS = 'id,sr_no,name,created_at,code,type,fabric_color,master,machine_emb,hand_emb,lining_color,piping_color,tailor,tailor_started_at,tailor_ended_at,is_done,mach_emb_person,mach_emb_status,hand_emb_person,hand_emb_status,pleats,pm_started_at,pm_ended_at,pm_work';
+// Validate an uploaded picture. Empty / null / undefined -> { ok: true, value: null } (no picture).
+// Anything else must be data:image/(jpeg|png|webp);base64,<payload>, decode to at most REF_IMAGE_MAX_BYTES and start with that
+// format's real file signature - otherwise { ok: false, error } with a message the designer can act on.
+function parseRefImage(v) {
+  if (v === undefined || v === null || v === '') return { ok: true, value: null };
+  const bad = { ok: false, error: 'The reference picture is not a valid JPG, PNG or WebP image - please choose the picture again.' };
+  const big = { ok: false, error: 'The reference picture is too large (max 1.5 MB) - please choose a smaller picture.' };
+  if (typeof v !== 'string') return bad;
+  if (v.length > Math.ceil(REF_IMAGE_MAX_BYTES / 3) * 4 + 64) return big;
+  const m = /^data:image\/(jpeg|png|webp);base64,([A-Za-z0-9+/]+={0,2})$/.exec(v);
+  if (!m || m[2].length % 4 !== 0) return bad;
+  const b64 = m[2], bytes = b64.length / 4 * 3 - (b64.endsWith('==') ? 2 : b64.endsWith('=') ? 1 : 0);
+  if (bytes > REF_IMAGE_MAX_BYTES) return big;
+  const head = Buffer.from(b64.slice(0, 24), 'base64');
+  const sig = { jpeg: h => h[0] === 0xFF && h[1] === 0xD8 && h[2] === 0xFF,
+    png: h => h.slice(0, 8).equals(Buffer.from([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])),
+    webp: h => h.slice(0, 4).toString('latin1') === 'RIFF' && h.slice(8, 12).toString('latin1') === 'WEBP' };
+  if (head.length < 12 || !sig[m[1]](head)) return bad;
+  return { ok: true, value: v };
+}
+// The sample list without ref_image. If one of SAMPLE_LIST_COLS is missing in the database (an older SQL file not run), PostgREST
+// refuses the explicit list - fall back to select=* exactly as before (doGetSamples then drops ref_image before building rows).
+async function sampleListRecords() {
+  try {
+    const all = [];
+    for (let offset = 0; ; offset += 1000) {
+      const page = (await sbFetch('GET', 'design_samples?select=' + SAMPLE_LIST_COLS + '&order=id.asc&limit=1000&offset=' + offset)) || [];
+      all.push(...page);
+      if (page.length < 1000) break;
+    }
+    return all;
+  } catch (e) { return sbSelectAll('design_samples', 'id'); }
+}
+// Ids of samples that have a reference picture (id column only). ref_image column not added yet -> none.
+async function sampleRefImageIds() {
+  const ids = new Set();
+  try {
+    for (let offset = 0; ; offset += 1000) {
+      const page = (await sbFetch('GET', 'design_samples?select=id&ref_image=not.is.null&order=id.asc&limit=1000&offset=' + offset)) || [];
+      page.forEach(r => ids.add(r.id));
+      if (page.length < 1000) break;
+    }
+  } catch (e) { /* ref_image column not added yet */ }
+  return ids;
+}
+// { row } -> { success, found, dataUrl }. Gate: every role that can getSamples except driver (checkPermission).
+async function doGetSampleRefImage(params) {
+  const row = parseRow(params);
+  if (!row) return { success: false, error: 'Invalid row.' };
+  let rec;
+  try { rec = ((await sbFetch('GET', `design_samples?id=eq.${row - 1}&select=id,ref_image&limit=1`)) || [])[0]; }
+  catch (e) { return { success: true, found: false }; }   // ref_image column not added yet -> no picture
+  if (!rec || !rec.ref_image) return { success: true, found: false };
+  return { success: true, found: true, dataUrl: rec.ref_image };
+}
+// { row, refImage } -> add / replace; { row, refImage: null } (or '') -> remove. Admin: any sample. Designer: only samples whose
+// designer name equals the logged-in name (from the session, never the browser's word). Every other role is refused (also by
+// ROLE_PERMISSIONS). Same picture validation as addSample.
+async function doSetSampleRefImage(params) {
+  const role = (params.role || '').toString(), me = (params.authenticatedName || '').toString();
+  if (role !== 'admin' && role !== 'designer') return { success: false, error: 'Only the designer or admin can change the reference picture.' };
+  const row = parseRow(params);
+  if (!row) return { success: false, error: 'Invalid row.' };
+  if (!Object.prototype.hasOwnProperty.call(params, 'refImage')) return { success: false, error: 'No picture sent.' };
+  const img = parseRefImage(params.refImage);
+  if (!img.ok) return { success: false, error: img.error };
+  const rec = ((await sbFetch('GET', `design_samples?id=eq.${row - 1}&select=id,name&limit=1`)) || [])[0];
+  if (!rec) return { success: false, error: 'Sample not found.' };
+  if (role === 'designer' && (!me || rec.name !== me)) return { success: false, error: 'You can only change the picture on your own samples.' };
+  try { await sbUpdate('design_samples', rec.id, { ref_image: img.value }); }
+  catch (e) { return { success: false, refImageSaved: false, error: 'Reference pictures are not switched on yet - ask the admin to run the ref_image SQL in Supabase.' }; }
+  return { success: true, hasRefImage: !!img.value };
 }
 
 async function doAddSample(params) {
@@ -5220,6 +5312,10 @@ async function doAddSample(params) {
     });
   }
   if (!hasAnyFabric) return { success: false, error: 'At least one fabric is required.' };
+  // Release 129 (Automation #32): an invalid picture rejects the WHOLE save (nothing is written), so the designer fixes it while
+  // the typed details are still on screen. No picture -> exactly as before.
+  const refImg = parseRefImage(params.refImage);
+  if (!refImg.ok) return { success: false, error: refImg.error };
 
   const srNo = (await sbGetMaxId('design_samples')) + 1;
 
@@ -5231,16 +5327,32 @@ async function doAddSample(params) {
   };
   const pleats = (params.pleats || '').toString().trim();
   let created;
-  if (pleats) {
-    try { created = await sbInsertOne('design_samples', Object.assign({ pleats }, sampleRec)); }
-    catch (e) { created = await sbInsertOne('design_samples', sampleRec); } // pleats column not added yet
-  } else created = await sbInsertOne('design_samples', sampleRec);
+  // Release 129 (Automation #32): with a picture, first try the insert WITH ref_image (pleats fallback kept inside); if that fails
+  // (ref_image column not added yet) save the sample exactly as before, without the picture, and answer refImageSaved:false.
+  let refImageSaved = false;
+  if (refImg.value) {
+    const withImg = Object.assign({ ref_image: refImg.value }, sampleRec);
+    try {
+      if (pleats) {
+        try { created = await sbInsertOne('design_samples', Object.assign({ pleats }, withImg)); }
+        catch (e) { created = await sbInsertOne('design_samples', withImg); } // pleats column not added yet
+      } else created = await sbInsertOne('design_samples', withImg);
+      refImageSaved = true;
+    } catch (e) { created = null; } // ref_image column not added yet -> the unchanged save below
+  }
+  if (!created) {   // Release 129 (Automation #32): no picture (or it could not be stored) -> the pre-Release 129 save, unchanged
+    if (pleats) {
+      try { created = await sbInsertOne('design_samples', Object.assign({ pleats }, sampleRec)); }
+      catch (e) { created = await sbInsertOne('design_samples', sampleRec); } // pleats column not added yet
+    } else created = await sbInsertOne('design_samples', sampleRec);
+  }
 
   const slotsToInsert = fabricSlots
     .filter(f => f.fabric_name || f.fabric_color || f.meters != null)
     .map(f => Object.assign({ sample_id: created.id }, f));
   if (slotsToInsert.length) await sbInsertMany('sample_fabrics', slotsToInsert);
 
+  if (refImg.value) return { success: true, row: created.id + 1, srNo, refImageSaved };   // Release 129 (Automation #32)
   return { success: true, row: created.id + 1, srNo };
 }
 
