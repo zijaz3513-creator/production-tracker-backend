@@ -4727,6 +4727,7 @@ async function doUpdateTailor(params) {
   if (!row) return { success: false, error: 'Invalid row.' };
   const tailor = (params.tailor || '').toString();
   const id = row - 2;
+  { const g = await tailorReassignGuard(id, tailor); if (g) return g; }   // Release 126 (Automation #29)
 
   if (tailor === '') {
     await sbUpdate('orders', id, { tailor: null, tailor_assigned_at: null });
@@ -4761,6 +4762,23 @@ async function doUpdateTailor(params) {
   return { success: true };
 }
 
+// === R126 REASSIGN GUARD START
+// Release 126 (Automation #29, 17719 / 913): the tailor of a line cannot be changed or unassigned while ANOTHER tailor has an active or pending
+// (waiting for QC) job on it - otherwise the order says one tailor while a different tailor's job gets approved and paid. Re-assigning the same
+// tailor is always allowed. Returns null (allowed) or the error response. Callers: Orders edit modal, bulk edit (per row), master scan assign,
+// MCP assign_tailor - each already shows / returns a per-row error without breaking the rest.
+async function tailorReassignGuard(id, tailor) {
+  const rec = ((await sbFetch('GET', `orders?id=eq.${id}&select=order_no,sku,tailor&limit=1`)) || [])[0];
+  if (!rec || !rec.order_no || !rec.sku || (rec.tailor || '') === tailor) return null;
+  const jobs = (await sbFetch('GET', `atelier_jobs?order_no=eq.${encodeURIComponent(rec.order_no)}&sku=eq.${encodeURIComponent(rec.sku)}&status=in.(active,pending)&select=id,tailor,status`)) || [];
+  const other = jobs.find(j => j.tailor !== tailor);
+  if (!other) return null;
+  const st = other.status === 'pending' ? 'waiting for QC' : 'in progress';
+  return { success: false, jobBlocked: { tailor: other.tailor, status: other.status },
+    error: `Tailor ${other.tailor} has this order line ${st} — it cannot be ${tailor ? 'reassigned' : 'unassigned'} now. ` +
+      (other.status === 'pending' ? 'Let QC approve / reject it first' : `Let ${other.tailor} finish it (then QC)`) + `, or ask the admin to cancel ${other.tailor}'s job (Workstation → Find job → Cancel).` };
+}
+// === R126 REASSIGN GUARD END
 
 // ── DATA CLEANUP (admin): close stale / duplicate / mistaken orders without counting them as real production ──
 const CLEANUP_REASONS = ['Duplicate order', 'Old / already delivered', 'Entered by mistake', 'Test order', 'Other'];
@@ -4793,7 +4811,8 @@ async function doMarkDone(params) {
   if (!row) return { success: false, error: 'Invalid row.' };
   const id = row - 2;
 
-  const rec = await sbFetch('GET', 'orders?id=eq.' + id + '&select=tailor,fabric_status,order_no');
+  // Release 126: + sku / garment / master / notes / urgent so the tailor's pay job can be credited (blocks below unchanged)
+  const rec = await sbFetch('GET', 'orders?id=eq.' + id + '&select=tailor,fabric_status,order_no,sku,garment_type,master,notes,urgent');
   const s = rec && rec[0];
   if (!s) return { success: false, error: 'Order not found.' };
   if (isReadyMadeStatus(s.fabric_status)) {
@@ -4804,8 +4823,73 @@ async function doMarkDone(params) {
   }
   await sbUpdate('orders', id, { is_done: true, done_at: new Date().toISOString() });
   pushShopifyUpdate(s.order_no, 'Production complete — Done ✅');
-  return { success: true };
+  // Release 126 (Automation #29): an ADMIN Mark Done pays the assigned tailor exactly once. Only admin / fulfillment (the roles that may also
+  // approve in QC; role comes from the server session): tailor and inventory also hold markDone, and must not be able to pay a piece past QC.
+  // A failure here never undoes the Done (reported back instead).
+  let credit = null;
+  if (MARK_DONE_CREDIT_ROLES.indexOf((params.role || '').toString()) !== -1) try { credit = await markDoneCreditTailor(s, (params.authenticatedName || params.role || 'admin').toString()); }
+  catch (e) { console.error('Mark Done credit failed:', e.message); credit = { error: 'Marked Done, but the tailor pay job could not be recorded: ' + e.message }; }
+  return Object.assign({ success: true }, credit ? { credit } : {});
 }
+// === R126 MARK DONE CREDIT START
+// Release 126 (Automation #29): before this, doMarkDone set is_done without any pay job, so the tailor earned nothing for the piece and their
+// QC-rejected attempt stayed 'rework' (Danish M4, 18005 / 261). Now, after marking Done:
+//   - an approved job already exists for this order_no+sku (any tailor)  -> nothing is created (no double pay; double Mark Done / retry safe);
+//   - else the ASSIGNED tailor's latest active / pending / rework job for the line is approved (approved_at now, duration + reject history kept);
+//   - else a new approved job is created for the assigned tailor (garment / master / notes from the order line, qty 1, no stitching time).
+// approved_by = 'Mark Done (was rework|pending|active) by <name>' or 'Mark Done (new) by <name>' - that marker is how doUndoMarkDone finds and
+// reverses ONLY this route's credit (never a normal QC approval, whose approved_by is the approver's name).
+const MARK_DONE_CREDIT_ROLES = ['admin', 'fulfillment'];
+async function markDoneCreditTailor(s, who) {
+  if (!s.order_no || !s.sku || String(s.order_no).startsWith(SAMPLE_PREFIX)) return null;
+  const sample = false;   // order lines only (samples have their own done flow) - passed explicitly to piecePayFor
+  const line = `order_no=eq.${encodeURIComponent(s.order_no)}&sku=eq.${encodeURIComponent(s.sku)}`;
+  const appr = (await sbFetch('GET', `atelier_jobs?${line}&status=eq.approved&select=id,tailor,approved_by&limit=1`)) || [];
+  if (appr.length) return { alreadyPaid: true, tailor: appr[0].tailor, jobId: appr[0].id };
+  const nowIso = new Date().toISOString();
+  const settings = await getAtelierSettings();
+  const cand = ((await sbFetch('GET', `atelier_jobs?${line}&tailor=eq.${encodeURIComponent(s.tailor)}&status=in.(active,pending,rework)&select=*&order=created_at.desc`)) || [])
+    .sort((a, b) => String(b.created_at || '').localeCompare(String(a.created_at || '')) || (b.id - a.id));
+  const j = cand[0];
+  if (j) {
+    const qty = Number(j.qty) || 1, rate = (settings.type_rates || {})[j.garment_type];
+    const patch = { status: 'approved', approved_at: nowIso, approved_by: `${MARK_DONE_BY} (was ${j.status}) by ${who}`,
+      pay_amount: settings.mode === 'trial' ? +(Number(rate || 0) * qty).toFixed(3) : null };   // same stored amount rule as doAtelierApproveJob
+    if (j.status === 'active') {   // stop its timer: the piece is finished
+      const accum = Number(j.accum_ms || 0) + (j.run_since ? Math.max(0, Date.now() - new Date(j.run_since).getTime()) : 0);
+      Object.assign(patch, { accum_ms: accum, run_since: null, end_at: nowIso, duration_ms: accum });
+    }
+    await sbUpdate('atelier_jobs', j.id, patch);
+    logLineEvent(s.order_no, s.sku, 'done', `Mark Done by ${who} — Tailor ${s.tailor} credited for this piece (${j.status} job approved, ${piecePayFor(j.garment_type, qty, sample).toFixed(3)} KD)`, who);
+    return { credited: true, mode: 'approved-existing', was: j.status, tailor: s.tailor, jobId: j.id, amount: piecePayFor(j.garment_type, qty, sample) };
+  }
+  const model = atelierModelFromSku(s.sku), gt = s.garment_type || '';
+  const rate = (settings.type_rates || {})[gt];
+  const job = await sbInsertOne('atelier_jobs', {
+    tailor: s.tailor, order_no: s.order_no, sku: s.sku, model, garment_type: gt, qty: 1, master: s.master || null, urgent: !!s.urgent, notes: s.notes || '',
+    manual: false, status: 'approved', standard_min: (await getStandardMinutes(model, gt)) * 1, start_at: nowIso, end_at: nowIso, run_since: null, accum_ms: 0,
+    approved_at: nowIso, approved_by: `${MARK_DONE_BY} (new) by ${who}`, pay_amount: settings.mode === 'trial' ? +(Number(rate || 0)).toFixed(3) : null });
+  logLineEvent(s.order_no, s.sku, 'done', `Mark Done by ${who} — Tailor ${s.tailor} credited for this piece (no tailoring job existed, ${piecePayFor(gt, 1, sample).toFixed(3)} KD)`, who);
+  return { credited: true, mode: 'created', tailor: s.tailor, jobId: job && job.id, amount: piecePayFor(gt, 1, sample) };
+}
+// Reverses only the Mark Done credit(s) for this order line: 'was rework' -> rework (pay_amount 0, like a reject), 'was pending' -> pending,
+// 'was active' -> active (paused, time kept), 'new' -> the created job is deleted. QC-approved jobs are never touched.
+async function markDoneUndoCredit(orderNo, sku) {
+  if (!orderNo || !sku) return [];
+  const jobs = (await sbFetch('GET', `atelier_jobs?order_no=eq.${encodeURIComponent(orderNo)}&sku=eq.${encodeURIComponent(sku)}&status=eq.approved&select=id,tailor,approved_by`)) || [];
+  const undone = [];
+  for (const j of jobs.filter(isMarkDoneCredit)) {
+    const was = (String(j.approved_by).match(/^Mark Done \((?:was )?(\w+)\)/) || [])[1];
+    if (was === 'new') await sbFetch('DELETE', `atelier_jobs?id=eq.${j.id}`, undefined, { Prefer: 'return=minimal' });
+    else if (was === 'rework') await sbUpdate('atelier_jobs', j.id, { status: 'rework', approved_at: null, approved_by: null, pay_amount: 0 });
+    else if (was === 'pending') await sbUpdate('atelier_jobs', j.id, { status: 'pending', approved_at: null, approved_by: null, pay_amount: null });
+    else if (was === 'active') await sbUpdate('atelier_jobs', j.id, { status: 'active', approved_at: null, approved_by: null, pay_amount: null, end_at: null, duration_ms: null, run_since: null });
+    else continue;
+    undone.push({ jobId: j.id, tailor: j.tailor, was });
+  }
+  return undone;
+}
+// === R126 MARK DONE CREDIT END
 
 // ── READY-MADE APPROVALS (supervisor) ────────────────────────────────────
 // Ready-made pieces never get a tailor job, so they can't be finished by
@@ -4921,7 +5005,11 @@ async function doUndoMarkDone(params) {
   const row = parseRow(params);
   if (!row) return { success: false, error: 'Invalid row.' };
   await sbUpdate('orders', row - 2, { is_done: false, done_at: null });
-  return { success: true };
+  // Release 126: also reverse the tailor pay credit that Mark Done recorded for this line (approved_by marker only - QC approvals untouched)
+  let creditUndone = [];
+  try { const r = ((await sbFetch('GET', `orders?id=eq.${row - 2}&select=order_no,sku&limit=1`)) || [])[0]; if (r) creditUndone = await markDoneUndoCredit(r.order_no, r.sku); }
+  catch (e) { console.error('Undo Mark Done credit failed:', e.message); return { success: true, creditError: 'Order reopened, but the Mark Done pay credit could not be reversed: ' + e.message }; }
+  return { success: true, creditUndone };
 }
 
 async function doDeleteOrder(params) {
@@ -5655,24 +5743,32 @@ async function doAtelierStartJob(params) {
     if (!rec.tailor_started_at) { try { await sbUpdate('design_samples', rec.id, { tailor_started_at: new Date().toISOString() }); } catch (e) {} }
     const blocked = await sbFetch('GET', `atelier_jobs?order_no=eq.${encodeURIComponent(orderNo)}&tailor=eq.${encodeURIComponent(tailor)}&status=eq.active&select=id`);
     if (blocked && blocked.length) return { success: false, error: 'This sample already has a job in progress.' };
-  } else if (!manual) {
-    // Re-verify against the assignment itself — never trust the client here.
-    const rows = await sbFetch('GET', `orders?order_no=eq.${encodeURIComponent(orderNo)}&sku=eq.${encodeURIComponent(sku)}&tailor=eq.${encodeURIComponent(tailor)}&limit=1&select=*`);
-    const rec = rows && rows[0];
-    if (!rec) return { success: false, error: 'This order line is not assigned to you.' };
-    garmentType = rec.garment_type; master = rec.master || null; notes = rec.notes || ''; urgent = !!rec.urgent;
-    qty = atelierQtyFromNotes(notes);
-
-    const blocked = await sbFetch('GET', `atelier_jobs?order_no=eq.${encodeURIComponent(orderNo)}&sku=eq.${encodeURIComponent(sku)}&status=in.(active,pending)&select=id,tailor`);
-    // Jobs owned by another tailor are stale (this line is assigned to this tailor now) — clear them.
-    const mine = [];
-    for (const bj of (blocked || [])) {
-      if (bj.tailor === tailor) mine.push(bj);
-      else await sbFetch('DELETE', `atelier_jobs?id=eq.${bj.id}`, undefined, { Prefer: 'return=minimal' });
+  } else {
+    // Release 126 (Automation #29, order 17719 / SKU 913): manual entry used to skip every check, so any tailor could start any order line
+    // (M8 at 12:51 while it was assigned to M10) and get the approved / paid job; the normal start did not require is_done=false (M10 started
+    // the Done line again at 16:16); and starting / finishing DELETED other tailors' active / pending jobs as "stale". Now one rule for both:
+    // the order line must be open and assigned to this tailor; another tailor's active / pending job blocks the start and is never deleted.
+    const lines = (await sbFetch('GET', `orders?order_no=eq.${encodeURIComponent(orderNo)}&sku=eq.${encodeURIComponent(sku)}&select=*&order=id.asc`)) || [];
+    if (lines.length || !manual) {
+      const open = lines.filter(r => !r.is_done);
+      const rec = open.find(r => r.tailor === tailor);
+      if (!rec) {
+        if (lines.length && !open.length) return { success: false, error: `Order ${orderNo} / SKU ${sku} is already Done — it cannot be started again.` };
+        const other = open.find(r => r.tailor);
+        if (other) return { success: false, error: `This order line is assigned to ${other.tailor}, not you. Ask the master / admin to reassign it before starting.`, assignedTo: other.tailor };
+        if (open.length) return { success: false, error: 'This order line is not assigned to any tailor yet — ask the master / admin to assign it to you first.' };
+        return { success: false, error: 'This order line is not assigned to you.' };
+      }
+      // garment / qty / master always from the order line (never from the client), manual or not
+      garmentType = rec.garment_type; master = rec.master || null; notes = rec.notes || ''; urgent = !!rec.urgent;
+      qty = atelierQtyFromNotes(notes);
+    } else if (!garmentType) {
+      return { success: false, error: 'Garment type is required for a manual entry.' };   // genuinely missing order line: manual entry allowed as before
     }
-    if (mine.length) return { success: false, error: 'This order line already has a job in progress.' };
-  } else if (!garmentType) {
-    return { success: false, error: 'Garment type is required for a manual entry.' };
+    const blocked = (await sbFetch('GET', `atelier_jobs?order_no=eq.${encodeURIComponent(orderNo)}&sku=eq.${encodeURIComponent(sku)}&status=in.(active,pending)&select=id,tailor,status`)) || [];
+    if (blocked.some(bj => bj.tailor === tailor)) return { success: false, error: 'This order line already has a job in progress.' };
+    const ob = blocked[0];
+    if (ob) return { success: false, error: `${ob.tailor} already has this order line ${ob.status === 'pending' ? 'waiting for QC' : 'in progress'}. It cannot be started twice — if that job is a stray one, ask the admin to cancel it (Find job → Cancel).`, blockedBy: { tailor: ob.tailor, status: ob.status } };
   }
 
   // Starting a new job automatically pauses whatever the tailor was
@@ -5810,10 +5906,8 @@ async function doAtelierFinishJob(params) {
     return { success: true, sample: true, piecePayAmount: piecePayFor(job.garment_type, job.qty, true), garmentType: job.garment_type || '' };   // Release 121 amendment: sample rate
   }
   await atelierUpdateJobWithReason(job.id, { accum_ms: accum, run_since: null, status: 'pending', end_at: now, duration_ms: accum, pause_reason: null });
-  try { // drop any other stale in-progress job for the same line
-    const dups = (await sbFetch('GET', `atelier_jobs?order_no=eq.${encodeURIComponent(job.order_no)}&sku=eq.${encodeURIComponent(job.sku)}&status=eq.active&id=neq.${job.id}&select=id`)) || [];
-    for (const d of dups) await sbFetch('DELETE', `atelier_jobs?id=eq.${d.id}`, undefined, { Prefer: 'return=minimal' });
-  } catch (e) { /* non-fatal */ }
+  // Release 126 (Automation #29): finishing no longer deletes other active jobs for the same line - that silently destroyed another tailor's
+  // attempt and time (17719 / 913). Start now refuses a second job on a line, and the admin can cancel a stray one via Find job.
   logLineEvent(job.order_no, job.sku, 'qc', `Tailoring finished by ${tailor} — waiting for QC approval — stitching time ${fmtDurationMs(accum)}`, tailor);
   notifyRoles(['atelier_supervisor'], 'Ready for QC', 'Order ' + job.order_no + ' finished by ' + tailor + ' — waiting for your approval.');
   return { success: true };
@@ -5878,9 +5972,11 @@ async function doAtelierMechanicCallsList() {
 }
 
 // ---- Tailor-facing today / history / earnings ----
-function atelierMonthStartIso() {
-  const now = new Date();
-  return new Date(now.getFullYear(), now.getMonth(), 1).toISOString();
+// Release 126 (Automation #29): the month starts at 00:00 Kuwait time (UTC+3, same pattern as doAtelierPiecePay), not server-local midnight
+// (Render runs in UTC, so 1st 00:00-03:00 Kuwait used to fall into the previous month). Used by History, Earnings and the payroll "Other figures".
+function atelierMonthStartIso(nowMs) {
+  const kwToday = new Date((nowMs == null ? Date.now() : nowMs) + 3 * 3600000).toISOString().slice(0, 10);
+  return new Date(kwToday.slice(0, 8) + '01T00:00:00+03:00').toISOString();
 }
 function atelierTodayStartIso() {
   const now = new Date();
@@ -5943,22 +6039,83 @@ async function doAtelierMyToday(params) {
   };
 }
 
+// === R126 HISTORY RECONCILE START
+// Release 126 (Automation #29): a QC-rejected attempt keeps status 'rework' for ever, even when the order line is later completed (by the same
+// tailor, another tailor, or an admin Mark Done) - History showed "Tailor" and Earnings counted it as rework. Display-side reconciliation only:
+// the stored row is never changed. For each rework job: a LATER approved job for the same order_no+sku (any tailor, approved after the rejection)
+// or the order line being Done => displayStatus 'done' + completedAfterReject, naming who completed it. Duplicate order_no+sku rows / missing order
+// rows are handled; any lookup failure returns null so the caller keeps today's display (never breaks History / Earnings).
+const MARK_DONE_BY = 'Mark Done';   // Release 126: approved_by marker prefix for pay jobs credited by an admin Mark Done (see doMarkDone)
+const isMarkDoneCredit = j => /^Mark Done \((was (rework|pending|active)|new)\)/.test(String((j && j.approved_by) || ''));
+async function atelierReconcileRework(jobs) {
+  const rw = (jobs || []).filter(j => j && j.status === 'rework' && j.order_no && j.sku);
+  const out = new Map();
+  if (!rw.length) return out;
+  try {
+    const nos = [...new Set(rw.map(j => String(j.order_no)))];
+    const inList = nos.map(n => '"' + encodeURIComponent(n) + '"').join(',');   // same quoting as the sample in.() lookups
+    const [appr, ords] = await Promise.all([
+      sbFetch('GET', `atelier_jobs?status=eq.approved&order_no=in.(${inList})&select=id,tailor,order_no,sku,approved_at,approved_by,created_at`),
+      sbFetch('GET', `orders?order_no=in.(${inList})&select=id,order_no,sku,is_done,done_at,tailor`)]);
+    const key = (o, k) => String(o) + '|' + String(k);
+    const apBy = {}, orBy = {};
+    (appr || []).forEach(a => { (apBy[key(a.order_no, a.sku)] = apBy[key(a.order_no, a.sku)] || []).push(a); });
+    (ords || []).forEach(o => { (orBy[key(o.order_no, o.sku)] = orBy[key(o.order_no, o.sku)] || []).push(o); });
+    const ms = v => { const t = v ? new Date(v).getTime() : NaN; return isFinite(t) ? t : null; };
+    rw.forEach(j => {
+      const k = key(j.order_no, j.sku), rejAt = ms(j.rework_at) || ms(j.end_at) || ms(j.created_at) || 0;
+      const aps = (apBy[k] || []).filter(a => a.id !== j.id).sort((a, b) => (ms(b.approved_at) || 0) - (ms(a.approved_at) || 0));
+      const rows = orBy[k] || [];
+      const later = aps.find(a => (ms(a.approved_at) || 0) >= rejAt);
+      const allDone = rows.length > 0 && rows.every(r => r.is_done);
+      const openMine = rows.some(r => !r.is_done && r.tailor === j.tailor);
+      const doneAfter = rows.some(r => r.is_done && (ms(r.done_at) == null || ms(r.done_at) >= rejAt));
+      let by = null;
+      if (later) by = later;
+      else if (allDone || (doneAfter && !openMine)) by = aps[0] || { tailor: null, approved_by: null };   // line Done: credit whichever approved job exists
+      else { out.set(j.id, { displayStatus: 'rework', completedAfterReject: false, outstanding: true }); return; }
+      const viaMarkDone = !by.id || isMarkDoneCredit(by);
+      out.set(j.id, { displayStatus: 'done', completedAfterReject: true, outstanding: false,
+        completedByTailor: by.tailor || null, completedByOther: !!(by.tailor && by.tailor !== j.tailor),
+        completedByAdmin: viaMarkDone, completedByName: viaMarkDone && by.approved_by ? String(by.approved_by).replace(/^Mark Done \([^)]*\) by /, '') : null });
+    });
+    return out;
+  } catch (e) {
+    console.error('History reconcile failed (showing stored status):', e.message);
+    return null;
+  }
+}
+function atelierApplyReconcile(f, info) {
+  if (!info) return f;
+  return Object.assign(f, info);
+}
+// === R126 HISTORY RECONCILE END
+
 async function doAtelierMyHistory(params) {
   const tailor = (params.authenticatedName || '').toString();
   const jobs = (await sbFetch('GET', `atelier_jobs?tailor=eq.${encodeURIComponent(tailor)}&created_at=gte.${atelierMonthStartIso()}&select=*&order=created_at.desc`)) || [];
-  return { success: true, jobs: jobs.map(formatAtelierJob) };
+  // Release 126: superseded rework rows are annotated (displayStatus 'done' + who completed it); stored status untouched; null map = old display
+  const rec = await atelierReconcileRework(jobs);
+  return { success: true, reconciled: !!rec, jobs: jobs.map(j => atelierApplyReconcile(formatAtelierJob(j), rec && rec.get(j.id))) };
 }
 
+// Release 126 (Automation #29): Earnings = the admin piece-pay report for this tailor and the current Kuwait month (same function, approved_at in
+// month, piecePayFor amounts - not the stored pay_amount), so tailor and admin numbers match exactly; pending = pending jobs at the same rates;
+// reworkCount = rework attempts this month NOT yet superseded (outstanding). approved / pending / reworkCount keep their names.
 async function doAtelierMyEarnings(params) {
   const tailor = (params.authenticatedName || '').toString();
-  const jobs = (await sbFetch('GET', `atelier_jobs?tailor=eq.${encodeURIComponent(tailor)}&created_at=gte.${atelierMonthStartIso()}&select=status,pay_amount`)) || [];
-  let approved = 0, pending = 0, rework = 0;
-  jobs.forEach(j => {
-    if (j.status === 'approved') approved += Number(j.pay_amount || 0);
-    else if (j.status === 'pending') pending += Number(j.pay_amount || 0);
-    else if (j.status === 'rework') rework++;
-  });
-  return { success: true, approved: +approved.toFixed(3), pending: +pending.toFixed(3), reworkCount: rework };
+  if (!tailor) return { success: false, error: 'Not signed in.' };
+  const pp = await doAtelierPiecePay({ tailor });
+  const row = pp.rows.find(r => r.tailor === tailor) || ppFinishBucket(ppEmptyBucket({ tailor }));
+  const pend = (await sbFetch('GET', `atelier_jobs?tailor=eq.${encodeURIComponent(tailor)}&status=eq.pending&select=id,order_no,garment_type,qty`)) || [];
+  const pending = +pend.reduce((a, j) => { const sample = isSampleJob(j); return a + piecePayFor(j.garment_type, j.qty, sample); }, 0).toFixed(3);
+  const rwJobs = (await sbFetch('GET', `atelier_jobs?tailor=eq.${encodeURIComponent(tailor)}&status=eq.rework&created_at=gte.${atelierMonthStartIso()}&select=id,tailor,order_no,sku,status,rework_at,end_at,created_at`)) || [];
+  const rec = await atelierReconcileRework(rwJobs);
+  const reworkCount = rwJobs.filter(j => !(rec && rec.get(j.id) && rec.get(j.id).displayStatus === 'done')).length;
+  return { success: true, approved: row.pay, pending, pendingPieces: pend.reduce((a, j) => a + (Number(j.qty) || 1), 0), reworkCount, reworkOutstanding: true,
+    from: pp.from, to: pp.to, ratesText: pp.ratesText,
+    breakdown: { abayaBisht: row.abayaBisht, innerOther: row.innerOther, samples: row.samples, orderPieces: row.orderPieces, pieces: row.pieces, pay: row.pay,
+      abayaBishtPay: row.abayaBishtPay, innerOtherPay: row.innerOtherPay, samplesPay: row.samplesPay } };
 }
 
 // ---- Supervisor/admin: approvals ----
@@ -6140,7 +6297,14 @@ async function doAtelierApproveJob(params) {
       // Completed tab. (An order already marked Done keeps its original date.)
       const orderPatch = { rework_note: null };
       if (!orderRec.is_done) { orderPatch.is_done = true; orderPatch.done_at = new Date().toISOString(); }
+      // Release 126 (Automation #29, 17719 / 913): the line being completed now carries the tailor who is credited for it - before, orders.tailor
+      // kept whoever was assigned last (M1) while pay / history credited the job's tailor (M8). tailor_assigned_at is kept as-is (it records when the
+      // line was last handed over; the timeline note below records the correction). An already-Done row is not re-attributed.
+      const reattributed = !orderRec.is_done && job.tailor && orderRec.tailor !== job.tailor ? (orderRec.tailor || 'nobody') : null;
+      if (reattributed) orderPatch.tailor = job.tailor;
       await sbUpdate('orders', orderRec.id, orderPatch);
+      if (reattributed) logOrderEvent({ orderId: orderRec.id, orderNo: job.order_no, sku: job.sku }, 'tailoring',
+        `Done line credited to Tailor ${job.tailor} (QC approved their job) — it was assigned to ${reattributed}`, approver);
       if (!orderRec.is_done) {
         pushShopifyUpdate(job.order_no, 'Production complete — Done ✅');
         logOrderEvent({ orderId: orderRec.id, orderNo: job.order_no, sku: job.sku }, 'done', 'Production complete — order marked Done', approver);
@@ -6151,6 +6315,14 @@ async function doAtelierApproveJob(params) {
   return { success: true };
 }
 
+// === R126 PICK ROW START
+// Release 126: choose the order row a job belongs to among duplicate order_no+sku rows - the row held by the job's tailor in the expected Done
+// state, then any row held by that tailor, then any row in the expected state, then the first row (old behaviour). Never throws on null / [].
+function pickOrderRowForJob(rows, tailor, wantDone) {
+  const rs = Array.isArray(rows) ? rows : [];
+  return rs.find(r => r.tailor === tailor && !!r.is_done === !!wantDone) || rs.find(r => r.tailor === tailor) || rs.find(r => !!r.is_done === !!wantDone) || rs[0] || null;
+}
+// === R126 PICK ROW END
 // Rejection must always be attributed to one of three causes, so payroll
 // and standard-time analysis (and the tailor themselves) can see *why* a
 // job was sent back rather than just that it was.
@@ -6215,8 +6387,9 @@ async function doAtelierRejectJob(params) {
   // Fabric issue both need the main order record nudged so the right
   // person sees it next time they touch that order.
   if (job.order_no && job.sku) {
-    const orderRows = await sbFetch('GET', `orders?order_no=eq.${encodeURIComponent(job.order_no)}&sku=eq.${encodeURIComponent(job.sku)}&select=id&limit=1`);
-    const orderRec = orderRows && orderRows[0];
+    // Release 126: with duplicate order_no+sku rows, pick the row held by the job's tailor (same pattern as approve), not bare limit=1
+    const orderRows = await sbFetch('GET', `orders?order_no=eq.${encodeURIComponent(job.order_no)}&sku=eq.${encodeURIComponent(job.sku)}&select=id,is_done,tailor&order=id.desc`);
+    const orderRec = pickOrderRowForJob(orderRows, job.tailor, wasApproved);
     if (orderRec) {
       const stamp = new Date().toLocaleString();
       if (reason === "Master's issue") {
@@ -6305,8 +6478,9 @@ async function doAtelierRevertJob(params) {
   await sbFetch('DELETE', `atelier_jobs?id=eq.${id}`, undefined, { Prefer: 'return=minimal' });
 
   if (job.order_no && job.sku) {
-    const orderRows = await sbFetch('GET', `orders?order_no=eq.${encodeURIComponent(job.order_no)}&sku=eq.${encodeURIComponent(job.sku)}&select=id&limit=1`);
-    const orderRec = orderRows && orderRows[0];
+    // Release 126: tailor-matching row first among duplicates (same pattern as approve / reject), not bare limit=1
+    const orderRows = await sbFetch('GET', `orders?order_no=eq.${encodeURIComponent(job.order_no)}&sku=eq.${encodeURIComponent(job.sku)}&select=id,is_done,tailor&order=id.desc`);
+    const orderRec = pickOrderRowForJob(orderRows, job.tailor, false);
     if (orderRec) {
       const stamp = new Date().toLocaleString();
       await sbUpdate('orders', orderRec.id, {
@@ -6632,9 +6806,14 @@ async function doAtelierSetTypeDefault(params) {
 // from the garment type; only isSample === true selects the sample rate.
 // === R121 PIECE PAY START
 const PIECE_RATE_ABAYA = 1.5, PIECE_RATE_OTHER = 1, PIECE_RATE_SAMPLE = 1;   // Release 121 amendment: + PIECE_RATE_SAMPLE
-const PIECE_RATES_TEXT = 'Abaya orders 1.500 KD, everything else incl. samples 1.000 KD';   // Release 121 amendment: report wording
+const PIECE_RATE_BISHT = 1.5;   // Release 126 (Automation #29, Zeeshan 2026-12-27): Bisht ORDER pieces 1.500 KD like Abaya
+// Release 126: report wording - Bisht joins Abaya; samples stay 1.000 KD whatever the type (a Bisht / Abaya sample is still 1.000 KD)
+const PIECE_RATES_TEXT = 'Abaya and Bisht orders 1.500 KD; Inner and every other order garment 1.000 KD; samples 1.000 KD any type (Bisht 1.500, samples 1.000 any type)';
 const isAbayaType = g => /abaya/i.test(String(g || ''));
-function piecePayRate(garmentType, isSample) { return isSample === true ? PIECE_RATE_SAMPLE : isAbayaType(garmentType) ? PIECE_RATE_ABAYA : PIECE_RATE_OTHER; }
+const isBishtType = g => /bisht/i.test(String(g || ''));   // Release 126: same style as isAbayaType (case-insensitive, contains)
+const isAbayaBishtType = g => isAbayaType(g) || isBishtType(g);   // Release 126: the 1.500 KD order bucket
+// Release 126: Bisht orders take the Abaya rate; isSample === true still wins (samples 1.000 KD any type, Zeeshan's 2026-12-22 rule unchanged)
+function piecePayRate(garmentType, isSample) { return isSample === true ? PIECE_RATE_SAMPLE : isAbayaType(garmentType) ? PIECE_RATE_ABAYA : isBishtType(garmentType) ? PIECE_RATE_BISHT : PIECE_RATE_OTHER; }
 function piecePayFor(garmentType, qty, isSample) { const q = Number(qty) || 1; return +(q * piecePayRate(garmentType, isSample)).toFixed(3); }   // never NaN / blank
 // === R121 PIECE PAY END
 async function doAtelierPiecePay(params) {
@@ -6649,20 +6828,33 @@ async function doAtelierPiecePay(params) {
       (tailor ? `&tailor=eq.${encodeURIComponent(tailor)}` : '') + `&select=id,tailor,order_no,sku,garment_type,qty,approved_at,approved_by&order=approved_at.asc&limit=1000&offset=${offset}`)) || [];
     all.push(...page); if (page.length < 1000) break; offset += 1000;
   }
-  const isAbaya = isAbayaType;   // Release 121: shared helper (same regex)
+  // Release 126 (Automation #29): mutually exclusive buckets that add up - abayaBisht = Abaya + Bisht ORDER pcs (x1.500), innerOther = Inner and
+  // every other ORDER garment (x1.000), samples = sample pcs of any type (x1.000); orderPieces = abayaBisht + innerOther; pieces = orderPieces + samples.
+  // Amounts come from piecePayFor at report time from garment_type (no stored pay_amount is read here), so a rate change reprices every range.
+  // Legacy aliases kept for the live Release 124 screen during the backend-first deploy gap: abaya = abayaBisht (the 1.500 KD pcs) and
+  // other = innerOther + samples (the 1.000 KD pcs), so abaya x 1.5 + other x 1 still equals pay. The Release 126 screen reads the new fields only.
   const byT = {}, pieces = [];
   all.forEach(j => {
-    // Release 121 amendment: samples pay PIECE_RATE_SAMPLE whatever their type, so the "Abaya" column counts Abaya ORDER pieces only
-    // (the ones paid 1.500 KD) and samples of any type go to "other" (1.000 KD) - columns x rates always add up to the pay.
-    const qty = Number(j.qty) || 1, sample = isSampleJob(j), ab = !sample && isAbaya(j.garment_type), rate = piecePayRate(j.garment_type, sample);
-    const b = byT[j.tailor] || (byT[j.tailor] = { tailor: j.tailor, abaya: 0, other: 0, samples: 0, pieces: 0, pay: 0 });
-    if (ab) b.abaya += qty; else b.other += qty; if (sample) b.samples += qty; b.pieces += qty; b.pay += qty * rate;
-    if (tailor) pieces.push({ orderNo: j.order_no, sku: j.sku, garmentType: j.garment_type || '', qty, sample, rate, amount: piecePayFor(j.garment_type, qty, sample), approvedAt: j.approved_at });
+    const qty = Number(j.qty) || 1, sample = isSampleJob(j), rate = piecePayRate(j.garment_type, sample), amt = piecePayFor(j.garment_type, qty, sample);
+    const bucket = sample ? 'samples' : isAbayaBishtType(j.garment_type) ? 'abayaBisht' : 'innerOther';
+    const b = byT[j.tailor] || (byT[j.tailor] = ppEmptyBucket({ tailor: j.tailor }));
+    b[bucket] += qty; b[bucket + 'Pay'] += amt; b.pieces += qty; b.pay += amt;
+    if (tailor) pieces.push({ orderNo: j.order_no, sku: j.sku, garmentType: j.garment_type || '', qty, sample, bucket, rate, amount: piecePayFor(j.garment_type, qty, sample), approvedAt: j.approved_at });
   });
-  const rows = Object.values(byT).map(b => Object.assign(b, { pay: +b.pay.toFixed(3) })).sort((a, b) => b.pay - a.pay || a.tailor.localeCompare(b.tailor));
-  const total = rows.reduce((a, r) => ({ pieces: a.pieces + r.pieces, pay: +(a.pay + r.pay).toFixed(3) }), { pieces: 0, pay: 0 });
-  return { success: true, from, to, tailor, rates: { abaya: PIECE_RATE_ABAYA, other: PIECE_RATE_OTHER, sample: PIECE_RATE_SAMPLE }, ratesText: PIECE_RATES_TEXT, rows, total, pieces };   // Release 121 amendment: + sample rate / wording
+  const rows = Object.values(byT).map(ppFinishBucket).sort((a, b) => b.pay - a.pay || a.tailor.localeCompare(b.tailor));
+  const total = ppFinishBucket(rows.reduce((a, r) => { PP_SUM_KEYS.forEach(k => { a[k] += r[k]; }); return a; }, ppEmptyBucket({})));
+  return { success: true, from, to, tailor, rates: { abaya: PIECE_RATE_ABAYA, bisht: PIECE_RATE_BISHT, abayaBisht: PIECE_RATE_ABAYA, innerOther: PIECE_RATE_OTHER, other: PIECE_RATE_OTHER, sample: PIECE_RATE_SAMPLE },
+    ratesText: PIECE_RATES_TEXT, rows, total, pieces };   // Release 126: + bisht / bucket rates; total carries every bucket
 }
+// === R126 PP BUCKETS START
+const PP_SUM_KEYS = ['abayaBisht', 'innerOther', 'samples', 'abayaBishtPay', 'innerOtherPay', 'samplesPay', 'pieces', 'pay'];
+function ppEmptyBucket(base) { const b = Object.assign({}, base); PP_SUM_KEYS.forEach(k => { b[k] = 0; }); return b; }
+function ppFinishBucket(b) {
+  ['abayaBishtPay', 'innerOtherPay', 'samplesPay', 'pay'].forEach(k => { b[k] = +(+b[k]).toFixed(3); });
+  b.orderPieces = b.abayaBisht + b.innerOther; b.abaya = b.abayaBisht; b.other = b.innerOther + b.samples;   // Release 126: legacy aliases (see above)
+  return b;
+}
+// === R126 PP BUCKETS END
 
 async function doAtelierPayrollReport() {
   const jobs = (await sbFetch('GET', `atelier_jobs?created_at=gte.${atelierMonthStartIso()}&select=*`)) || [];
