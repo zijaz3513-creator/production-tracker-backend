@@ -5108,7 +5108,7 @@ function buildSampleRowArray(rec, fabricsBySampleId) {
   row[38] = rec.pm_started_at || '';
   row[39] = rec.pm_ended_at || '';
   row[40] = rec.pm_work || '';
-  row[41] = piecePayFor(rec.type || 'Abaya', 1, true);   // Release 121: what the tailor is paid for this sample (amendment: samples 1.000 KD whatever the type)
+  row[41] = piecePayFor(rec.type || 'Abaya', 1, true);   // Release 121: what the tailor is paid for this sample (Release 127: Bisht sample 1.500, other samples 1.000)
   return row;
 }
 
@@ -6115,7 +6115,8 @@ async function doAtelierMyEarnings(params) {
   return { success: true, approved: row.pay, pending, pendingPieces: pend.reduce((a, j) => a + (Number(j.qty) || 1), 0), reworkCount, reworkOutstanding: true,
     from: pp.from, to: pp.to, ratesText: pp.ratesText,
     breakdown: { abayaBisht: row.abayaBisht, innerOther: row.innerOther, samples: row.samples, orderPieces: row.orderPieces, pieces: row.pieces, pay: row.pay,
-      abayaBishtPay: row.abayaBishtPay, innerOtherPay: row.innerOtherPay, samplesPay: row.samplesPay } };
+      abayaBishtPay: row.abayaBishtPay, innerOtherPay: row.innerOtherPay, samplesPay: row.samplesPay,
+      bishtSamples: row.bishtSamples, otherSamples: row.otherSamples, bishtSamplesPay: row.bishtSamplesPay, otherSamplesPay: row.otherSamplesPay } };   // Release 127: sample split
 }
 
 // ---- Supervisor/admin: approvals ----
@@ -6800,6 +6801,8 @@ async function doAtelierSetTypeDefault(params) {
 // Release 121 amendment: samples (any type) 1.000 KD; sample jobs are also approved when the sample is marked done (doMarkSampleDone).
 // Release 121 (Automation #19): ONE place for the piece rate / amount - the payroll report, the tailor's sample screens (scan, line
 // card, job card, finish / mark-done toasts) and getSamples row[41] all use piecePayFor, so a screen can never disagree with the report.
+// Release 127 (Automation #30): rule below superseded for Bisht - a garment type containing "bisht" (any case) is 1.500 KD order OR sample; every
+// other sample stays 1.000 KD; see PIECE_RATES_TEXT / piecePayRate.
 // Rule (Release 121 amendment, Zeeshan 2026-12-22 "the rate for the samples to be one kd"): every SAMPLE = 1.000 KD per piece whatever its
 // type (Abaya included); ORDER pieces unchanged since Release 94: garment type containing "abaya" (any case) = 1.500 KD, everything else
 // (incl. blank) = 1.000 KD; x qty. Sample-ness is an explicit input (isSample, from the SAMPLE- order_no / the sample flow), never guessed
@@ -6807,13 +6810,15 @@ async function doAtelierSetTypeDefault(params) {
 // === R121 PIECE PAY START
 const PIECE_RATE_ABAYA = 1.5, PIECE_RATE_OTHER = 1, PIECE_RATE_SAMPLE = 1;   // Release 121 amendment: + PIECE_RATE_SAMPLE
 const PIECE_RATE_BISHT = 1.5;   // Release 126 (Automation #29, Zeeshan 2026-12-27): Bisht ORDER pieces 1.500 KD like Abaya
-// Release 126: report wording - Bisht joins Abaya; samples stay 1.000 KD whatever the type (a Bisht / Abaya sample is still 1.000 KD)
-const PIECE_RATES_TEXT = 'Abaya and Bisht orders 1.500 KD; Inner and every other order garment 1.000 KD; samples 1.000 KD any type (Bisht 1.500, samples 1.000 any type)';
+// Release 127 (Automation #30, Zeeshan 2026-12-27 "the Bisht is still not calculated as 1.5kd in the samples"): Bisht is 1.500 KD everywhere,
+// samples included; every other sample (Abaya samples too) stays 1.000 KD. Replaces the Release 126 "samples 1.000 KD any type" wording.
+const PIECE_RATES_TEXT = 'Abaya orders and Bisht (order or sample) 1.500 KD; Inner and every other order garment 1.000 KD; every other sample (Abaya, Inner, any non-Bisht type) 1.000 KD';
 const isAbayaType = g => /abaya/i.test(String(g || ''));
 const isBishtType = g => /bisht/i.test(String(g || ''));   // Release 126: same style as isAbayaType (case-insensitive, contains)
 const isAbayaBishtType = g => isAbayaType(g) || isBishtType(g);   // Release 126: the 1.500 KD order bucket
-// Release 126: Bisht orders take the Abaya rate; isSample === true still wins (samples 1.000 KD any type, Zeeshan's 2026-12-22 rule unchanged)
-function piecePayRate(garmentType, isSample) { return isSample === true ? PIECE_RATE_SAMPLE : isAbayaType(garmentType) ? PIECE_RATE_ABAYA : isBishtType(garmentType) ? PIECE_RATE_BISHT : PIECE_RATE_OTHER; }
+// Release 127: order of checks = Bisht FIRST (1.500 KD order or sample), then isSample === true (every non-Bisht sample 1.000 KD, Abaya sample
+// included - Zeeshan's 2026-12-22 flat sample rule now applies to non-Bisht samples only), then Abaya order 1.500, everything else 1.000.
+function piecePayRate(garmentType, isSample) { return isBishtType(garmentType) ? PIECE_RATE_BISHT : isSample === true ? PIECE_RATE_SAMPLE : isAbayaType(garmentType) ? PIECE_RATE_ABAYA : PIECE_RATE_OTHER; }
 function piecePayFor(garmentType, qty, isSample) { const q = Number(qty) || 1; return +(q * piecePayRate(garmentType, isSample)).toFixed(3); }   // never NaN / blank
 // === R121 PIECE PAY END
 async function doAtelierPiecePay(params) {
@@ -6833,25 +6838,31 @@ async function doAtelierPiecePay(params) {
   // Amounts come from piecePayFor at report time from garment_type (no stored pay_amount is read here), so a rate change reprices every range.
   // Legacy aliases kept for the live Release 124 screen during the backend-first deploy gap: abaya = abayaBisht (the 1.500 KD pcs) and
   // other = innerOther + samples (the 1.000 KD pcs), so abaya x 1.5 + other x 1 still equals pay. The Release 126 screen reads the new fields only.
+  // Release 127 (Automation #30): samples -> bishtSamples (x1.500) + otherSamples (x1.000), both mutually exclusive with the order buckets;
+  // samples / samplesPay stay as their totals; orderPieces = abayaBisht + innerOther; pieces = orderPieces + samples; pay = sum of the four bucket pays.
+  // Legacy aliases now by RATE: abaya = abayaBisht + bishtSamples (all 1.500 KD pcs), other = innerOther + otherSamples (all 1.000 KD pcs).
   const byT = {}, pieces = [];
   all.forEach(j => {
     const qty = Number(j.qty) || 1, sample = isSampleJob(j), rate = piecePayRate(j.garment_type, sample), amt = piecePayFor(j.garment_type, qty, sample);
-    const bucket = sample ? 'samples' : isAbayaBishtType(j.garment_type) ? 'abayaBisht' : 'innerOther';
+    // Release 127: samples split by rate - bishtSamples (x1.500) / otherSamples (x1.000); samples = their sum (ppFinishBucket)
+    const bucket = sample ? (isBishtType(j.garment_type) ? 'bishtSamples' : 'otherSamples') : isAbayaBishtType(j.garment_type) ? 'abayaBisht' : 'innerOther';
     const b = byT[j.tailor] || (byT[j.tailor] = ppEmptyBucket({ tailor: j.tailor }));
     b[bucket] += qty; b[bucket + 'Pay'] += amt; b.pieces += qty; b.pay += amt;
     if (tailor) pieces.push({ orderNo: j.order_no, sku: j.sku, garmentType: j.garment_type || '', qty, sample, bucket, rate, amount: piecePayFor(j.garment_type, qty, sample), approvedAt: j.approved_at });
   });
   const rows = Object.values(byT).map(ppFinishBucket).sort((a, b) => b.pay - a.pay || a.tailor.localeCompare(b.tailor));
   const total = ppFinishBucket(rows.reduce((a, r) => { PP_SUM_KEYS.forEach(k => { a[k] += r[k]; }); return a; }, ppEmptyBucket({})));
-  return { success: true, from, to, tailor, rates: { abaya: PIECE_RATE_ABAYA, bisht: PIECE_RATE_BISHT, abayaBisht: PIECE_RATE_ABAYA, innerOther: PIECE_RATE_OTHER, other: PIECE_RATE_OTHER, sample: PIECE_RATE_SAMPLE },
+  return { success: true, from, to, tailor, rates: { abaya: PIECE_RATE_ABAYA, bisht: PIECE_RATE_BISHT, abayaBisht: PIECE_RATE_ABAYA, innerOther: PIECE_RATE_OTHER, other: PIECE_RATE_OTHER, sample: PIECE_RATE_SAMPLE,
+      bishtSamples: PIECE_RATE_BISHT, otherSamples: PIECE_RATE_SAMPLE },   // Release 127: + sample bucket rates (sample = the non-Bisht sample rate)
     ratesText: PIECE_RATES_TEXT, rows, total, pieces };   // Release 126: + bisht / bucket rates; total carries every bucket
 }
 // === R126 PP BUCKETS START
-const PP_SUM_KEYS = ['abayaBisht', 'innerOther', 'samples', 'abayaBishtPay', 'innerOtherPay', 'samplesPay', 'pieces', 'pay'];
+const PP_SUM_KEYS = ['abayaBisht', 'innerOther', 'bishtSamples', 'otherSamples', 'abayaBishtPay', 'innerOtherPay', 'bishtSamplesPay', 'otherSamplesPay', 'pieces', 'pay'];   // Release 127: samples split
 function ppEmptyBucket(base) { const b = Object.assign({}, base); PP_SUM_KEYS.forEach(k => { b[k] = 0; }); return b; }
 function ppFinishBucket(b) {
-  ['abayaBishtPay', 'innerOtherPay', 'samplesPay', 'pay'].forEach(k => { b[k] = +(+b[k]).toFixed(3); });
-  b.orderPieces = b.abayaBisht + b.innerOther; b.abaya = b.abayaBisht; b.other = b.innerOther + b.samples;   // Release 126: legacy aliases (see above)
+  ['abayaBishtPay', 'innerOtherPay', 'bishtSamplesPay', 'otherSamplesPay', 'pay'].forEach(k => { b[k] = +(+b[k]).toFixed(3); });   // Release 127: + sample split
+  b.samples = b.bishtSamples + b.otherSamples; b.samplesPay = +(b.bishtSamplesPay + b.otherSamplesPay).toFixed(3);   // Release 127: sample totals
+  b.orderPieces = b.abayaBisht + b.innerOther; b.abaya = b.abayaBisht + b.bishtSamples; b.other = b.innerOther + b.otherSamples;   // Release 127: legacy aliases by rate (see above)
   return b;
 }
 // === R126 PP BUCKETS END
