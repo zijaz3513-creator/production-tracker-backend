@@ -3839,6 +3839,12 @@ const FR_PART_ORDER = { fabric: 0, lining: 1, piping: 2, interfacing: 3, pleats:
 const FR_NO_ORDER_MSG = 'Request fabric from your open order — tap 🧵 on the order.';   // Release 133 (Automation #38)
 const FR_VOICE_MIMES = ['audio/webm', 'audio/mp4', 'audio/ogg', 'audio/mpeg', 'audio/wav'];   // Release 133 (Automation #38)
 const FR_VOICE_MIN = 1024, FR_VOICE_MAX = 1536 * 1024, FR_VOICE_SECONDS_MAX = 75;   // Release 133 (Automation #38): bytes of RAW audio; seconds = client-reported, sanity only
+// Release 134 (Automation #39): masters / tailors do NOT pick the fabric any more — they SAY it on the voice note (or type it); the inventory person
+// listens, picks the fabric + metres in the inventory app and approves. So a master / tailor request carries NO lines: any lines the phone sends
+// are ignored (never trusted), and a voice note OR a typed note (2+ characters) is required — an empty request tells the inventory nothing.
+// Admin's free request is unchanged (admin picks the fabric lines). Statuses in_purchase / not_in_purchase come from the inventory and pass through.
+const FR_SAY_IT_MSG = 'Record a voice note saying what fabric you need — or type it in the note.';   // Release 134 (Automation #39)
+const FR_OPEN_STATUSES = ['pending', 'in_purchase', 'not_in_purchase', 'approved'];   // Release 134 (Automation #39): still open at the inventory
 // Release 133 (Automation #38): { voice: null } (none) | { voice: { mime, seconds, b64 } } | { error } — an invalid voice note sends NOTHING.
 function frVoice(v) {
   if (v == null || v === '' || v === false) return { voice: null };
@@ -3939,8 +3945,8 @@ async function doFabricRequestSheet(params) {
   const lines = (f.lines || []).map(l => ({ part: l.part, component: l.component, linked: !!l.linked, fabricId: l.linked ? Number(l.id) : null, code: l.code || '', name: l.name || '',
     colour: l.color || '', perPiece: Number(l.qty) || 0, metres: Math.round((Number(l.qty) || 0) * pieces * 1000) / 1000, unit: l.unit || 'm', stock: l.stock == null ? null : Number(l.stock), shelf: l.shelf || '',
     tick: !!l.linked && FR_PART_ORDER[l.component] !== undefined && (Number(l.qty) || 0) > 0 }));
-  const open = mine.ok ? (mine.data.requests || []).filter(r => ['pending', 'approved'].includes(r.status) && slipNorm(r.orderNo) === slipNorm(rec.order_no) && frSkuEq(r.sku, rec.sku))
-    .map(r => ({ code: r.code, status: r.status, created: r.created })) : [];
+  const open = mine.ok ? (mine.data.requests || []).filter(r => FR_OPEN_STATUSES.includes(r.status) && slipNorm(r.orderNo) === slipNorm(rec.order_no) && frSkuEq(r.sku, rec.sku))
+    .map(r => ({ code: r.code, status: r.status, created: r.created })) : [];   // Release 134 (Automation #39): in purchase / not in purchase count as open too
   return { success: true, row: rec.id + 2, orderNo: rec.order_no, sku: rec.sku, pieces, sheetFound: !!(f.success && f.found), regError: f.success ? '' : (f.error || 'Could not read the Fabric & SKU register.'),
     lines, alreadyTakenOut: prior.uses, alreadyText: frPriorText(prior.uses), alreadyError: prior.error, openRequests: open, inventoryReady: !!(process.env.INVENTORY_IMAGE_KEY || '') };
 }
@@ -3961,17 +3967,22 @@ async function doFabricSearch(params) {
     .sort((a, b) => a[0] - b[0] || String(a[1].name + a[1].color_name).localeCompare(String(b[1].name + b[1].color_name)));
   return { success: true, items: hits.slice(0, 20).map(([, f]) => frItem(f)), more: hits.length > 20 };
 }
-// fabricRequestCreate: { row | orderNo [+ sku] (optional for admin ONLY), reason, note, requestKey, lines: [{ fabricId, metres, component? }], voice? }   (Release 133 (Automation #38): order-only for master / tailor + voice)
+// fabricRequestCreate: { row | orderNo [+ sku] (optional for admin ONLY), reason, note, requestKey, lines: [{ fabricId, metres, component? }] (ADMIN only), voice? }   (Release 133 (Automation #38): order-only for master / tailor + voice)
+// Release 134 (Automation #39): master / tailor -> voice-only: params.lines are IGNORED (never read, never forwarded, no register read), voice note or
+// typed note required; the inventory picks the fabric. Admin -> unchanged (lines required, each snapshotted from the register).
 async function doFabricRequestCreate(params) {
   const who = frWho(params); if (who.error) return { success: false, error: who.error };
   const hasOrder = parseInt(params.row, 10) >= 2 || !!String(params.orderNo || '').replace(/^#/, '').trim();   // Release 133 (Automation #38)
   if (!hasOrder && who.role !== 'admin') return { success: false, error: FR_NO_ORDER_MSG };   // Release 133 (Automation #38): master / tailor need an open order of theirs
   const vc = frVoice(params.voice); if (vc.error) return { success: false, error: vc.error };   // Release 133 (Automation #38): checked before anything is read or sent
+  const sayOnly = who.role !== 'admin';   // Release 134 (Automation #39): master / tailor say what they need; the inventory picks the fabric
+  const note = String(params.note || '').trim().slice(0, 500);   // Release 134 (Automation #39)
+  if (sayOnly && !vc.voice && note.length < 2) return { success: false, error: FR_SAY_IT_MSG };   // Release 134 (Automation #39): an empty request tells the inventory nothing
   if (!(process.env.INVENTORY_IMAGE_KEY || '')) return { success: false, error: (await frInvCall('fabric_req_create', {})).error };
   const reason = String(params.reason || '').trim();
   if (!FR_REASONS.includes(reason)) return { success: false, error: 'Pick a reason.' };
-  const inLines = Array.isArray(params.lines) ? params.lines : [];
-  if (!inLines.length) return { success: false, error: 'Tick at least one fabric line.' };
+  const inLines = sayOnly ? [] : (Array.isArray(params.lines) ? params.lines : []);   // Release 134 (Automation #39): master / tailor lines ignored
+  if (!sayOnly && !inLines.length) return { success: false, error: 'Tick at least one fabric line.' };   // Release 134 (Automation #39): admin only
   if (inLines.length > 20) return { success: false, error: 'Too many lines (max 20).' };
   // the order line (optional), with the ownership rule
   let rec = null;
@@ -3980,16 +3991,18 @@ async function doFabricRequestCreate(params) {
     rec = ln.rec;
   }
   // each line is snapshotted from the REGISTER (never from what the phone sent): code / name / colour / unit / shelf at request time
-  const R = await frRegFabrics(); if (R.error) return { success: false, error: 'Could not read the Fabric & SKU register (' + R.error + '). Nothing was sent – try again.' };
-  const byId = {}; R.fabs.forEach(f => { byId[Number(f.id)] = f; });
   const lines = [];
-  for (let i = 0; i < inLines.length; i++) {
-    const l = inLines[i] || {}, fid = parseInt(l.fabricId, 10), m = Math.round((parseFloat(l.metres) || 0) * 1000) / 1000;
-    if (!(fid > 0) || !byId[fid]) return { success: false, error: 'Line ' + (i + 1) + ': that fabric is not in the Fabric & SKU register (QR ' + (l.fabricId || '?') + ').' };
-    if (!(m > 0)) return { success: false, error: 'Line ' + (i + 1) + ': enter the metres (above 0).' };
-    if (m > 1000) return { success: false, error: 'Line ' + (i + 1) + ': too many metres.' };
-    const it = frItem(byId[fid]);
-    lines.push({ fabric_id: fid, qty: m, code: it.code, name: it.name, colour: it.colour, unit: it.unit, shelf: it.shelf, component: String(l.component || '').slice(0, 30) || null });
+  if (inLines.length) {   // Release 134 (Automation #39): only admin lines need the register here
+    const R = await frRegFabrics(); if (R.error) return { success: false, error: 'Could not read the Fabric & SKU register (' + R.error + '). Nothing was sent – try again.' };
+    const byId = {}; R.fabs.forEach(f => { byId[Number(f.id)] = f; });
+    for (let i = 0; i < inLines.length; i++) {
+      const l = inLines[i] || {}, fid = parseInt(l.fabricId, 10), m = Math.round((parseFloat(l.metres) || 0) * 1000) / 1000;
+      if (!(fid > 0) || !byId[fid]) return { success: false, error: 'Line ' + (i + 1) + ': that fabric is not in the Fabric & SKU register (QR ' + (l.fabricId || '?') + ').' };
+      if (!(m > 0)) return { success: false, error: 'Line ' + (i + 1) + ': enter the metres (above 0).' };
+      if (m > 1000) return { success: false, error: 'Line ' + (i + 1) + ': too many metres.' };
+      const it = frItem(byId[fid]);
+      lines.push({ fabric_id: fid, qty: m, code: it.code, name: it.name, colour: it.colour, unit: it.unit, shelf: it.shelf, component: String(l.component || '').slice(0, 30) || null });
+    }
   }
   let warning = '';
   if (rec) { const p = await frPriorUses(rec.order_no, rec.sku); warning = frPriorText(p.uses).slice(0, 500); }
@@ -3997,13 +4010,15 @@ async function doFabricRequestCreate(params) {
   const ck = String(params.requestKey || '');
   const requestKey = 'trk-' + crypto.createHash('sha256').update(who.role + '|' + who.name + '|' + (/^[A-Za-z0-9_-]{8,64}$/.test(ck) ? ck : crypto.randomBytes(16).toString('hex'))).digest('hex').slice(0, 40);
   const body = { request_key: requestKey, requester_name: who.name, requester_role: who.role, order_no: rec ? String(rec.order_no).replace(/^#/, '') : null, sku: rec ? rec.sku : null,
-    reason, note: String(params.note || '').trim().slice(0, 500), warning, lines };
+    reason, note, warning, lines };   // Release 134 (Automation #39): note trimmed once above; lines = [] for master / tailor
   if (vc.voice) Object.assign(body, { voice_mime: vc.voice.mime, voice_seconds: vc.voice.seconds, voice_b64: vc.voice.b64 });   // Release 133 (Automation #38)
   const r = await frInvCall('fabric_req_create', body);
   if (!r.ok) return { success: false, error: r.error };
   const req = r.data.request || {};
+  const what = lines.length ? lines.map(l => ((l.code ? l.code + ' ' : '') + l.name + ' ' + l.colour).trim() + ' ' + l.qty + ' ' + l.unit).join(', ') + (vc.voice ? ' with voice note' : '')   // Release 133 (Automation #38): "with voice note"
+    : (vc.voice ? 'by voice note' + (note ? ' + note "' + note.slice(0, 120) + '"' : '') : 'note "' + note.slice(0, 120) + '"') + ' – the inventory picks the fabric';   // Release 134 (Automation #39): voice-only wording, no empty line list
   if (rec && !r.data.duplicate) logOrderEvent({ orderId: rec.id, orderNo: rec.order_no, sku: rec.sku }, 'fabric',
-    'Fabric requested from inventory: ' + (req.code || 'request') + ' — ' + lines.map(l => ((l.code ? l.code + ' ' : '') + l.name + ' ' + l.colour).trim() + ' ' + l.qty + ' ' + l.unit).join(', ') + ' (reason: ' + reason + ')' + (vc.voice ? ' with voice note' : ''), who.name);   // Release 133 (Automation #38): "with voice note"
+    'Fabric requested from inventory: ' + (req.code || 'request') + ' — ' + what + ' (reason: ' + reason + ')', who.name);   // Release 134 (Automation #39)
   return { success: true, request: req, duplicate: !!r.data.duplicate };
 }
 async function doFabricRequestMine(params) {
@@ -4015,7 +4030,7 @@ async function doFabricRequestMine(params) {
 async function doFabricRequestCancel(params) {
   const who = frWho(params); if (who.error) return { success: false, error: who.error };
   const id = String(params.id || '').trim(); if (!id) return { success: false, error: 'Which request?' };
-  const r = await frInvCall('fabric_req_cancel', { id, requester_name: who.name, requester_role: who.role });   // inventory: only your own, only while pending
+  const r = await frInvCall('fabric_req_cancel', { id, requester_name: who.name, requester_role: who.role });   // inventory: only your own, only while pending / in purchase / not in purchase (Release 134 (Automation #39))
   if (!r.ok) return { success: false, error: r.error };
   const req = r.data.request || {};
   if (req.orderNo && !r.data.already) logOrderEvent({ orderNo: req.orderNo, sku: req.sku || null }, 'fabric', 'Fabric request ' + (req.code || '') + ' cancelled by ' + who.name, who.name);
