@@ -1985,6 +1985,7 @@ async function doShopFulfil(params) {
     try {
       const recs = rows.length ? ((await sbFetch('GET', `orders?id=in.(${rows.join(',')})&is_done=eq.false&select=id,sku,order_no`)) || []) : [];
       for (const rec of recs) { await sbUpdate('orders', rec.id, { is_done: true, done_at: new Date().toISOString() }); logOrderEvent({ orderId: rec.id, orderNo: rec.order_no, sku: rec.sku }, 'done', 'Fulfilled in ' + st.name + ' by ' + who + ' — marked Done', who); }
+      if (typeof qcStockHook === 'function') recs.forEach(rec => qcStockHook(rec.id, { source: 'Fulfilled in ' + st.name + ' → Done', actor: who }));   // Release 131: Done → hook (a Hekayeeh order is not Aeon Abaya → excluded)
     } catch (e) {}
     return { success: true };
   }
@@ -2001,6 +2002,7 @@ async function doShopFulfil(params) {
     for (const row of rows) {
       await sbUpdate('orders', row.id, { is_done: true, done_at: new Date().toISOString() });
       logOrderEvent({ orderId: row.id, orderNo: no, sku: row.sku }, 'done', 'Fulfilled on Shopify by ' + who + ' — marked Done', who);
+      if (typeof qcStockHook === 'function') qcStockHook(row.id, { source: 'Fulfilled on Shopify → Done', actor: who });   // Release 131: Done → +1 (the fulfilment already took it off: lands at 0)
     }
   } catch (e) {}
   logOrderEvent({ orderNo: no }, 'done', r.already ? 'Already fulfilled on Shopify' : 'Order fulfilled on Shopify (' + st.name + ') by ' + who, who);
@@ -2484,6 +2486,10 @@ async function routeActionInner(action, params) {
     case 'qcReportSetSettings': return doQcReportSetSettings(params);
     case 'qcReportPreview': return doQcReportPreview(params);
     case 'qcReportRunNow': return doQcReportRunNow(params);
+    // Release 131 (Automation #35): Factory stock from QC — admin only, same bypass as the settings actions above
+    case 'qcStockGetSettings': return doQcStockGetSettings();
+    case 'qcStockSetSettings': return doQcStockSetSettings(params);
+    case 'qcStockRetry': return doQcStockRetry(params);
     default: return { success: false, error: 'Unknown action: ' + action };
   }
 }
@@ -4832,6 +4838,7 @@ async function doDataCleanup(params) {
     return { success: false, error: 'Run the data-cleanup SQL (cleanup_at / cleanup_by / cleanup_note columns) first.' };
   }
   logOrderEvent({ orderId: row - 2, orderNo: rec[0].order_no, sku: rec[0].sku }, 'admin', 'Data cleanup — ' + reason, actorOf(params));
+  if (typeof qcStockHook === 'function') qcStockHook(row - 2, { source: 'Data cleanup (' + reason + ')', actor: actorOf(params) });   // Release 131: closed, not production → −1 if it was counted
   return { success: true, at: nowIso, reason };
 }
 async function doUndoCleanup(params) {
@@ -4839,6 +4846,7 @@ async function doUndoCleanup(params) {
   const row = parseRow(params);
   if (!row) return { success: false, error: 'Invalid row.' };
   await sbUpdate('orders', row - 2, { is_done: false, done_at: null, cleanup_at: null, cleanup_by: null, cleanup_note: null });
+  if (typeof qcStockHook === 'function') qcStockHook(row - 2, { source: 'Undo cleanup', actor: actorOf(params) });   // Release 131
   return { success: true };
 }
 
@@ -4865,6 +4873,7 @@ async function doMarkDone(params) {
   let credit = null;
   if (MARK_DONE_CREDIT_ROLES.indexOf((params.role || '').toString()) !== -1) try { credit = await markDoneCreditTailor(s, (params.authenticatedName || params.role || 'admin').toString()); }
   catch (e) { console.error('Mark Done credit failed:', e.message); credit = { error: 'Marked Done, but the tailor pay job could not be recorded: ' + e.message }; }
+  if (typeof qcStockHook === 'function') qcStockHook(id, { source: 'Mark Done', actor: (params.authenticatedName || params.role || '').toString(), jobId: credit && credit.jobId });   // Release 131: Done → +1
   return Object.assign({ success: true }, credit ? { credit } : {});
 }
 // === R126 MARK DONE CREDIT START
@@ -5000,6 +5009,7 @@ async function doReadyMadeApprove(params) {
   if (chk.error) return { success: false, error: chk.error };
   await sbUpdate('orders', chk.rec.id, { is_done: true, done_at: new Date().toISOString(), rework_note: null });
   pushShopifyUpdate(chk.rec.order_no, 'Production complete — Done ✅');
+  if (typeof qcStockHook === 'function') qcStockHook(chk.rec.id, { source: 'Ready-made approve', actor: (params.authenticatedName || params.role || '').toString() });   // Release 131: excluded unless "count ready-made" is on
   return { success: true };
 }
 async function doReadyMadeReject(params) {
@@ -5041,6 +5051,7 @@ async function doUndoMarkDone(params) {
   const row = parseRow(params);
   if (!row) return { success: false, error: 'Invalid row.' };
   await sbUpdate('orders', row - 2, { is_done: false, done_at: null });
+  if (typeof qcStockHook === 'function') qcStockHook(row - 2, { source: 'Undo Done', actor: (params.authenticatedName || params.role || '').toString() });   // Release 131: −1 if it was counted
   // Release 126: also reverse the tailor pay credit that Mark Done recorded for this line (approved_by marker only - QC approvals untouched)
   let creditUndone = [];
   try { const r = ((await sbFetch('GET', `orders?id=eq.${row - 2}&select=order_no,sku&limit=1`)) || [])[0]; if (r) creditUndone = await markDoneUndoCredit(r.order_no, r.sku); }
@@ -5051,6 +5062,8 @@ async function doUndoMarkDone(params) {
 async function doDeleteOrder(params) {
   const row = parseRow(params);
   if (!row) return { success: false, error: 'Invalid row.' };
+  // Release 131 (Automation #35): the line is wiped below — reverse its Factory piece first if one was counted (snapshot of the line)
+  if (typeof qcStockHook === 'function') { try { const was = ((await sbFetch('GET', `orders?id=eq.${row - 2}&select=id,order_no,sku,is_done,cleanup_at,fabric_status,fabric_source&limit=1`)) || [])[0]; if (was) qcStockHook(was, { source: 'Delete order', actor: (params.authenticatedName || params.role || '').toString(), forceDesired: 0 }); } catch (e) { console.error('QC stock (delete):', e.message); } }
   await deleteHandParts(row - 2);   // Release 100: the row can be reused by a new order - its hand parts must not stay
   await sbUpdate('orders', row - 2, {
     sr_no: null, order_no: null, sku: null, fabric_status: null,
@@ -5573,6 +5586,7 @@ async function doMarkSampleDone(params) {
     try { await sbUpdate('design_samples', id, { tailor_ended_at: new Date().toISOString(), is_done: true }); }
     catch (e) { return { success: false, payCounted: true, error: 'The piece pay was recorded but the sample could not be marked Done. Please tap Mark Done again (it will not be paid twice).' }; }
   }
+  if (typeof qcStockHook === 'function') qcStockHook({ order_no: SAMPLE_PREFIX + (s.code || id), sku: s.code || String(id) }, { source: 'Sample Mark Done', actor: (params.authenticatedName || params.role || '').toString(), jobId: paid && paid.jobId, forceDesired: 1 });   // Release 131: logged as excluded
   const out = { success: true, piecePayAmount: piecePayFor(gt, 1, true), garmentType: gt };   // Release 121 amendment: sample rate
   if (paid && paid.warning) out.payWarning = paid.warning;
   return out;
@@ -6047,6 +6061,7 @@ async function doAtelierFinishJob(params) {
     if (sm && sm.hand_emb_person && !(sm.hand_emb_status || '').startsWith('GREEN')) return { success: false, error: 'Still waiting on hand embroidery (' + sm.hand_emb_person + ') — pause instead, finish when it is back.', embBlocked: { kind: 'hand', person: sm.hand_emb_person, sample: true, row: sm.id + 1 } };
     await atelierUpdateJobWithReason(job.id, { accum_ms: accum, run_since: null, status: 'approved', end_at: now, duration_ms: accum, pause_reason: null, approved_at: now, approved_by: 'sample', pay_amount: null });
     if (sm) { try { await sbUpdate('design_samples', sm.id, { tailor_ended_at: now, is_done: true }); } catch (e) {} }
+    if (typeof qcStockHook === 'function') qcStockHook({ order_no: job.order_no, sku: job.sku || code }, { source: 'Sample finished', actor: tailor, jobId: job.id, forceDesired: 1 });   // Release 131: logged as excluded
     // Release 121: the amount this finished sample counts for in the piece-pay report (display only; accounting unchanged)
     return { success: true, sample: true, piecePayAmount: piecePayFor(job.garment_type, job.qty, true), garmentType: job.garment_type || '' };   // Release 121 amendment: sample rate
   }
@@ -6456,6 +6471,8 @@ async function doAtelierApproveJob(params) {
         logOrderEvent({ orderId: orderRec.id, orderNo: job.order_no, sku: job.sku }, 'done', 'Production complete — order marked Done', approver);
       }
     }
+    // Release 131 (Automation #35): QC pass → Factory +1 (queued; never blocks the approval). No tracker line → logged as excluded.
+    if (typeof qcStockHook === 'function') qcStockHook(orderRec ? orderRec.id : { order_no: job.order_no, sku: job.sku }, { source: 'QC approve', actor: approver, jobId: id, forceDesired: orderRec ? undefined : 1 });
   }
   if (SHOPIFY_ENABLED) pushShopifyUpdate(job.order_no, `Tailoring approved — ${job.tailor}, ${qty} pc(s)`);
   return { success: true };
@@ -6594,6 +6611,9 @@ async function doAtelierRejectJob(params) {
         logOrderEvent({ orderId: orderRec.id, orderNo: job.order_no, sku: job.sku }, 'reopened',
           `QC approval undone by ${approver} — the piece was sent back (${reason}), order line reopened`, approver);
       }
+      // Release 131 (Automation #35): passed → rework / scrap-remake (QC mistake) = Factory −1 (fulfilled guard in the worker); a reject
+      // without a prior pass leaves the line open → the hook finds nothing to move.
+      if (typeof qcStockHook === 'function') qcStockHook(orderRec.id, { source: 'QC reject' + (wasApproved ? ' after pass' : '') + ' (' + reason + ')', actor: approver, jobId: id });
     }
   }
 
@@ -6629,6 +6649,7 @@ async function doAtelierRevertJob(params) {
     const orderRec = pickOrderRowForJob(orderRows, job.tailor, false);
     if (orderRec) {
       const stamp = new Date().toLocaleString();
+      if (typeof qcStockHook === 'function') qcStockHook(orderRec.id, { source: 'QC revert / reassign', actor: approver, jobId: id });   // Release 131: line stays open → nothing to move
       await sbUpdate('orders', orderRec.id, {
         tailor: newTailor, tailor_assigned_at: new Date().toISOString(),
         // Admin reverts (a tailor's mis-click) carry no rework tag; QC / Fulfillment reverts do.
@@ -7471,6 +7492,428 @@ async function doQcReportRunNow(params) {
   return { success: true, reportDate: date, draftId: r.draftId, summary: r.summary, recreated: !!existing.length };
 }
 // ---- end Release 116 ----
+
+// ============================================================
+// Release 131 (Automation #35, approved by Zeeshan 2026-12-28): QC stock sync → Shopify location "Aeon Abaya (Factory)".
+// Shopify: order placed → committed +1 / available −1 (on hand unchanged); fulfilment → on hand −1. Factory on hand was pre-loaded
+// with the open orders (committed), so for orders placed AFTER that pre-load the finished piece must be ADDED when QC passes it and
+// taken off again if it goes back to rework — then fulfilment lands at 0 and nothing goes negative. Inventory adjustments ONLY:
+// orders, lines, fulfilments and sales data are never written.
+//   * The stock follows the order line's QC state: line Done (QC passed / ready, not a data cleanup) = 1 piece in the Factory,
+//     anything else = 0. Every path that changes that state calls qcStockHook(orderRowId, ctx) — ONE central function — which
+//     compares the line's wanted state with the ledger and queues at most one +1 / −1. Loops cancel out (+1 −1 +1 = net +1).
+//   * Ledger = Supabase table qc_stock_movements (SQL in automation-35-report.md). Keys: <QC job id>:pass:<n> / <QC job id>:rework:<n>
+//     (unique), plus a unique (line_ref, line_seq) slot per state change, so a double tap / refresh / retry / second server
+//     instance can never queue a second movement for the same change. The same key is sent to Shopify as @idempotent(key:).
+//   * The QC action never waits for Shopify: the hook only writes the ledger (fire-and-forget, serialised per line); a worker
+//     (startup + every minute + right after a queue) does the Shopify calls with backoff and a capped number of attempts.
+//   * Off unless switched on in Atelier Settings → "6 · 📦 Factory stock from QC" (app_config key qc_stock_sync) AND the ledger
+//     table exists AND the Aeon Abaya store connection exists. While off, nothing is queued and QC works exactly as before.
+//   Env (all optional): QC_STOCK_LOCATION_NAME (default "Aeon Abaya (Factory)"), QC_STOCK_STORE_NAME (default "Aeon Abaya"),
+//   QC_STOCK_API_VERSION (default 2026-10 — @idempotent exists from 2026-01; the rest of the server keeps SHOPIFY_API_VERSION).
+// ============================================================
+// === R131 QC STOCK START
+const QCS_LOCATION_NAME = String(process.env.QC_STOCK_LOCATION_NAME || 'Aeon Abaya (Factory)').trim();
+const QCS_STORE_NAME = String(process.env.QC_STOCK_STORE_NAME || 'Aeon Abaya').trim();
+const QCS_API_VERSION = String(process.env.QC_STOCK_API_VERSION || '2026-10').trim();
+const QCS_TABLE = 'qc_stock_movements', QCS_CFG_KEY = 'qc_stock_sync';
+const QCS_MAX_ATTEMPTS = 8;
+const QCS_BACKOFF_MS = [30000, 120000, 600000, 1800000, 3600000, 7200000, 21600000];   // then failed (shown in the log, Retry button)
+const QCS_EFFECTIVE = ['pending', 'done', 'failed'];   // statuses that count as "this piece is (being) moved"
+const QCS_SETUP_MSG = 'Factory stock sync is OFF: the ledger table qc_stock_movements does not exist yet. Run the SQL from automation-35-report.md in Supabase (SQL editor) once, then switch it on.';
+const QCS_DEFAULT = { enabled: false, ordersFrom: '', includeReadyMade: false, updatedAt: null, updatedBy: '' };
+const QCS_STATUS_LABEL = { pending: 'queued', done: 'done', failed: 'FAILED', blocked: 'BLOCKED', excluded: 'excluded — not moved', skipped: 'skipped — nothing to move', cancelled: 'cancelled (switched off)' };
+
+// ---- pure helpers (no network) ----
+const qcsLineRef = rec => String(rec.id) + ':' + String(rec.order_no || '').trim() + ':' + String(rec.sku || '').trim();
+const qcsIsSampleNo = no => String(no || '').startsWith(SAMPLE_PREFIX);
+const qcsIsReadyMade = rec => /^Ready Made/i.test(String((rec && rec.fabric_status) || '')) || /^RM:/.test(String((rec && rec.fabric_source) || ''));
+// wanted Factory pieces for this line: 1 while it is Done (QC passed / ready) and not closed by a data cleanup, else 0
+function qcsDesired(rec, ctx) {
+  if (ctx && (ctx.forceDesired === 0 || ctx.forceDesired === 1)) return ctx.forceDesired;
+  return rec && rec.order_no && rec.is_done && !rec.cleanup_at ? 1 : 0;
+}
+// "2026-12-28T14:30" (Kuwait, from the settings card) or a full ISO time → ms, else NaN
+function qcsParseFrom(v) {
+  const s = String(v == null ? '' : v).trim();
+  if (!s) return NaN;
+  if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(s)) return Date.parse(s + ':00+03:00');
+  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return Date.parse(s + 'T00:00:00+03:00');
+  return /^\d{4}-\d{2}-\d{2}T/.test(s) ? Date.parse(s) : NaN;
+}
+// Decide what one hook call must do for one order line, from the line + its ledger rows. Never talks to Shopify.
+//   → { action: 'none', why } | { action: 'insert', row }   (row.status 'pending' = a real movement, 'excluded' = logged only)
+function qcsPlan(rec, rows, ctx, settings, jobId, nowIso) {
+  ctx = ctx || {}; rows = rows || [];
+  const desired = qcsDesired(rec, ctx);
+  const seqRows = rows.filter(r => r.line_seq != null).sort((a, b) => a.line_seq - b.line_seq);
+  const intent = seqRows.filter(r => QCS_EFFECTIVE.indexOf(r.status) !== -1).reduce((a, r) => a + (Number(r.delta) || 0), 0);
+  if (desired === intent) return { action: 'none', why: desired ? 'already counted' : 'nothing to move' };
+  if (intent < 0 || intent > 1) return { action: 'none', why: 'ledger shows ' + intent + ' for this piece — check it by hand' };
+  const transition = desired > intent ? 'pass' : 'rework', delta = desired > intent ? 1 : -1;
+  const last = seqRows[seqRows.length - 1];
+  if (last && last.transition === transition && ['blocked', 'excluded', 'skipped'].indexOf(last.status) !== -1) return { action: 'none', why: 'already ' + last.status + ' — use Retry in the log' };
+  const base = { line_ref: qcsLineRef(rec), order_row_id: rec.id != null ? rec.id : null, order_no: String(rec.order_no || ''), sku: String(rec.sku || ''),
+    transition, delta, source: String(ctx.source || ''), actor: String(ctx.actor || ''), attempts: 0, flagged: false, created_at: nowIso, updated_at: nowIso };
+  if (transition === 'pass') {
+    const anchor = jobId ? String(jobId) : rec._noLine ? 'line-' + String(rec.order_no) + '-' + String(rec.sku) : 'row' + rec.id;
+    const why = qcsIsSampleNo(rec.order_no) ? 'design sample — samples never move Factory stock'
+      : rec._noLine ? 'QC job without a tracker order line — piece not linked, not moved'
+      : (qcsIsReadyMade(rec) && !(settings && settings.includeReadyMade)) ? 'ready-made piece taken from existing stock — not new production (Atelier Settings → count ready-made is off)' : '';
+    if (why) return { action: 'insert', row: Object.assign(base, { movement_key: anchor + ':pass:excluded', line_seq: null, job_id: jobId ? Number(jobId) || null : null, anchor, attempt: null, status: 'excluded', reason: why }) };
+    const n = seqRows.filter(r => r.transition === 'pass').length + 1;
+    return { action: 'insert', row: Object.assign(base, { movement_key: anchor + ':pass:' + n, line_seq: (last ? last.line_seq : 0) + 1, job_id: jobId ? Number(jobId) || null : null, anchor, attempt: n, status: 'pending', next_attempt_at: nowIso }) };
+  }
+  // reversal: keyed by the pass it undoes (same QC job id and number) — pass:2 is undone by rework:2
+  const p = seqRows.filter(r => r.transition === 'pass' && QCS_EFFECTIVE.indexOf(r.status) !== -1).pop() || {};
+  const anchor = p.anchor || 'row' + rec.id, n = p.attempt || 1;
+  return { action: 'insert', row: Object.assign(base, { movement_key: anchor + ':rework:' + n, line_seq: (last ? last.line_seq : 0) + 1, job_id: p.job_id != null ? p.job_id : null, anchor, attempt: n, status: 'pending', next_attempt_at: nowIso }) };
+}
+// The Shopify order line(s) for this piece → variant / inventory item, or why not. Never guesses.
+function qcsMatchLine(order, sku) {
+  const want = qcNormSku(sku);
+  const items = ((order.lineItems && order.lineItems.edges) || []).map(e => e.node).filter(li => qcNormSku(li.sku || (li.variant && li.variant.sku)) === want);
+  if (!items.length) return { none: true };
+  const vids = [...new Set(items.filter(li => li.variant && li.variant.id).map(li => li.variant.id))];
+  const qty = items.reduce((a, li) => a + (li.currentQuantity != null ? Number(li.currentQuantity) : Number(li.quantity) || 0), 0);
+  const left = items.reduce((a, li) => a + (Number(li.unfulfilledQuantity) || 0), 0);
+  const out = { items, qty, left, lineItemId: items[0].id };
+  if (vids.length > 1) return Object.assign(out, { ambiguous: 'SKU ' + sku + ' is on ' + vids.length + ' different variants in this order' });
+  if (vids.length === 1) { const v = items.find(li => li.variant && li.variant.id === vids[0]).variant; return Object.assign(out, { variantId: v.id, inventoryItemId: v.inventoryItem && v.inventoryItem.id, via: 'order line variant' }); }
+  return out;   // line has no variant (custom item / deleted variant) → catalogue fallback
+}
+// Fulfilled guard for a −1: only an order line with every piece still unfulfilled may be reversed.
+function qcsFulfilGuard(m) {
+  if (!(m.qty > 0)) return 'the Shopify order line was removed / refunded — check the Factory count by hand';
+  if (m.left <= 0) return 'already fulfilled on Shopify — the piece left with the order, so the −1 was NOT made (flagged for Zeeshan)';
+  if (m.left < m.qty) return (m.qty - m.left) + ' of ' + m.qty + ' already fulfilled — cannot tell which piece went back, −1 NOT made (flagged for Zeeshan)';
+  return '';
+}
+function qcsAdjustVars(r, locationId) {
+  return { idempotencyKey: r.movement_key, input: { reason: 'correction', name: 'available', referenceDocumentUri: 'gid://aeon/QCStock/' + r.movement_key,
+    changes: [{ delta: Number(r.delta), inventoryItemId: r.inventory_item_id, locationId, changeFromQuantity: null }] } };
+}
+const QCS_ADJUST = `mutation qcStockAdjust($input: InventoryAdjustQuantitiesInput!, $idempotencyKey: String!) {
+  inventoryAdjustQuantities(input: $input) @idempotent(key: $idempotencyKey) {
+    inventoryAdjustmentGroup { id createdAt reason referenceDocumentUri changes { name delta } }
+    userErrors { field message }
+  }
+}`;
+const QCS_ORDER_Q = `query($q: String!) { orders(first: 5, query: $q) { edges { node { id name createdAt cancelledAt
+  lineItems(first: 100) { edges { node { id sku quantity currentQuantity unfulfilledQuantity variant { id sku inventoryItem { id } } } } }
+  fulfillmentOrders(first: 20) { edges { node { status assignedLocation { name location { id } } lineItems(first: 100) { edges { node { lineItem { id } } } } } } } } } } }`;
+// Which locations Shopify assigned this piece's order line to (its fulfillment orders) → { ids, names }
+function qcsAssigned(order, m) {
+  const want = new Set((m.items || []).map(li => li.id)), ids = new Set(), names = new Set();
+  ((order.fulfillmentOrders && order.fulfillmentOrders.edges) || []).map(e => e.node).forEach(fo => {
+    if (!fo || /CANCELLED/i.test(fo.status || '')) return;
+    const has = ((fo.lineItems && fo.lineItems.edges) || []).some(e => e.node && e.node.lineItem && want.has(e.node.lineItem.id));
+    if (!has || !fo.assignedLocation) return;
+    if (fo.assignedLocation.location && fo.assignedLocation.location.id) ids.add(fo.assignedLocation.location.id);
+    names.add(fo.assignedLocation.name || (fo.assignedLocation.location && fo.assignedLocation.location.id) || 'unknown location');
+  });
+  return { ids: [...ids], names: [...names] };
+}
+const qcsBackoff = attempts => QCS_BACKOFF_MS[Math.min(Math.max(attempts, 1), QCS_BACKOFF_MS.length) - 1];
+function qcsSlim(r) {
+  const st = r.status || 'pending';
+  return { id: r.id, key: r.movement_key || '', orderNo: r.order_no || 'no order no.', sku: r.sku || 'no SKU', delta: Number(r.delta) || 0,
+    transition: r.transition === 'rework' ? 'back to rework' : r.transition === 'pass' ? 'QC passed' : (r.transition || 'unknown'),
+    status: st, statusLabel: QCS_STATUS_LABEL[st] || st, problem: st === 'failed' || st === 'blocked' || !!r.flagged,
+    note: r.error || r.reason || '', source: r.source || '', actor: r.actor || '', attempts: Number(r.attempts) || 0,
+    at: r.updated_at || r.created_at || null, createdAt: r.created_at || null, groupId: r.adjustment_group_id || '' };
+}
+
+// ---- storage: settings in app_config (existing table), ledger in qc_stock_movements (new) ----
+let qcsCache = null, qcsCacheAt = 0, qcsSetup = { at: 0, missing: null }, qcsWarnAt = 0;
+async function qcsSettings(force) {
+  if (!force && qcsCache && Date.now() - qcsCacheAt < 30000) return qcsCache;
+  let v = null;
+  try { v = await cfgGet(QCS_CFG_KEY); } catch (e) { console.error('QC stock: settings read failed:', e.message); if (qcsCache) return qcsCache; }
+  qcsCache = Object.assign({}, QCS_DEFAULT, v || {}); qcsCacheAt = Date.now();
+  return qcsCache;
+}
+async function qcsLedgerReady(force) {
+  if (!force && qcsSetup.missing !== null && Date.now() - qcsSetup.at < 300000) return !qcsSetup.missing;
+  try { await sbFetch('GET', QCS_TABLE + '?select=id&limit=1'); qcsSetup = { at: Date.now(), missing: false }; return true; }
+  catch (e) {
+    if (qcTableMissing(e)) { qcsSetup = { at: Date.now(), missing: true }; return false; }
+    console.error('QC stock: ledger check failed:', e.message); return false;   // unknown error: not ready this time, not cached
+  }
+}
+function qcsStore() {
+  const want = QCS_STORE_NAME.toLowerCase();
+  const hits = SHOP_STORES.filter(s => !isDsh(s) && s.domain && s.token && String(s.name || '').trim().toLowerCase() === want);
+  return hits.length === 1 ? hits[0] : null;
+}
+// settings switched on + ledger exists → settings, else null (with one clear log line every 10 minutes when the table is missing)
+async function qcsActive() {
+  const s = await qcsSettings();
+  if (!s.enabled) return null;
+  if (!(await qcsLedgerReady())) {
+    if (Date.now() - qcsWarnAt > 600000) { qcsWarnAt = Date.now(); console.warn(QCS_SETUP_MSG + ' (QC actions are not affected.)'); }
+    return null;
+  }
+  return s;
+}
+const qcsDup = e => /\(409\)|23505|duplicate key/i.test(String((e && e.message) || e || ''));
+
+// ---- THE central hook: every path that changes an order line's QC / Done state calls this. Never throws, never blocks. ----
+//   target = order row id (the hook reads the line's CURRENT state) or a line snapshot { id, order_no, sku, ... } (delete / samples)
+//   ctx    = { source, actor, jobId, forceDesired }
+const QCS_LINE_Q = new Map(), QCS_INFLIGHT = new Set();
+function qcStockHook(target, ctx) {
+  const k = target && typeof target === 'object' ? (target.id != null ? 'row:' + target.id : 'line:' + (target.order_no || '') + ':' + (target.sku || '')) : 'row:' + target;
+  const p = (QCS_LINE_Q.get(k) || Promise.resolve()).then(() => qcsEnqueue(target, ctx || {}))
+    .catch(e => { console.error('QC stock: could not queue the Factory movement (the QC action itself is unaffected):', e && e.message); return { error: e && e.message }; });
+  QCS_LINE_Q.set(k, p); QCS_INFLIGHT.add(p);
+  p.then(() => { QCS_INFLIGHT.delete(p); if (QCS_LINE_Q.get(k) === p) QCS_LINE_Q.delete(k); });
+  return p;
+}
+async function qcStockIdle() { while (QCS_INFLIGHT.size) await Promise.all([...QCS_INFLIGHT]); }
+async function qcsEnqueue(target, ctx) {
+  const s = await qcsActive(); if (!s) return { off: true };
+  let rec = target && typeof target === 'object' ? target : null;
+  if (!rec) {
+    const id = parseInt(target, 10); if (!(id >= 0)) return { none: 'no order line' };
+    rec = ((await sbFetch('GET', `orders?id=eq.${id}&select=id,order_no,sku,is_done,cleanup_at,fabric_status,fabric_source&limit=1`)) || [])[0];
+  }
+  if (!rec || !rec.order_no || !rec.sku) return { none: 'not an order line with an order no. and SKU' };
+  if (rec.id == null) rec = Object.assign({}, rec, { id: 'x', _noLine: true });   // a sample / a QC job without an order row: logged as excluded, never moved
+  const rows = (await sbFetch('GET', `${QCS_TABLE}?line_ref=eq.${encodeURIComponent(qcsLineRef(rec))}&select=id,movement_key,line_seq,transition,delta,status,anchor,attempt,job_id&order=id.asc`)) || [];
+  let jobId = ctx.jobId || null;
+  if (!jobId && qcsDesired(rec, ctx) === 1 && !qcsIsSampleNo(rec.order_no)) {   // name the pass after the QC job that passed the piece
+    const j = (await sbFetch('GET', `atelier_jobs?order_no=eq.${encodeURIComponent(rec.order_no)}&sku=eq.${encodeURIComponent(rec.sku)}&status=eq.approved&select=id,approved_at&order=approved_at.desc&limit=1`)) || [];
+    if (j[0]) jobId = j[0].id;
+  }
+  const plan = qcsPlan(rec, rows, ctx, s, jobId, new Date().toISOString());
+  if (plan.action !== 'insert') return plan;
+  try { await sbInsertOne(QCS_TABLE, plan.row); }
+  catch (e) { if (qcsDup(e)) return { action: 'none', why: 'duplicate — already queued', key: plan.row.movement_key }; throw e; }
+  if (plan.row.status === 'pending') qcsKick();
+  return plan;
+}
+
+// ---- Shopify side (dedicated API version, 20 s timeout) ----
+async function qcsGQL(store, query, variables) {
+  const ctl = new AbortController(), timer = setTimeout(() => ctl.abort(), 20000);
+  try {
+    const res = await fetch(`https://${store.domain}/admin/api/${QCS_API_VERSION}/graphql.json`, { method: 'POST', signal: ctl.signal,
+      headers: { 'Content-Type': 'application/json', 'X-Shopify-Access-Token': store.token }, body: JSON.stringify({ query, variables }) });
+    const text = await res.text(); let j = null; try { j = JSON.parse(text); } catch (e) { /* not JSON */ }
+    if (!j) throw new Error('Shopify answered HTTP ' + res.status + ' without data');
+    if (j.errors && j.errors.length) throw new Error('Shopify: ' + (Array.isArray(j.errors) ? j.errors.map(e => e.message || JSON.stringify(e)).join('; ') : JSON.stringify(j.errors)).slice(0, 300));
+    if (!res.ok || !j.data) throw new Error('Shopify answered HTTP ' + res.status);
+    return j.data;
+  } catch (e) { if (e && e.name === 'AbortError') throw new Error('Shopify took too long to answer'); throw e; }
+  finally { clearTimeout(timer); }
+}
+const QCS_LOC = {};   // store key → { id, at } (location resolved by NAME, never a hard-coded id)
+async function qcsLocation(store) {
+  const c = QCS_LOC[store.key]; if (c && Date.now() - c.at < 6 * 3600000) return { id: c.id };
+  const d = await qcsGQL(store, `query { locations(first: 100) { edges { node { id name isActive } } } }`, {});
+  const want = QCS_LOCATION_NAME.toLowerCase();
+  const hits = ((d.locations && d.locations.edges) || []).map(e => e.node).filter(n => String(n.name || '').trim().toLowerCase() === want && n.isActive !== false);
+  if (hits.length !== 1) return { error: hits.length ? 'more than one active location is called "' + QCS_LOCATION_NAME + '"' : 'no active location called "' + QCS_LOCATION_NAME + '" in ' + store.name };
+  QCS_LOC[store.key] = { id: hits[0].id, at: Date.now() };
+  return { id: hits[0].id };
+}
+// catalogue fallback when the order line carries no variant: exact SKU (unique only), then exact barcode (QUOTED search)
+async function qcsCatalogVariant(store, sku) {
+  const want = qcNormSku(sku), q = String(sku).replace(/["\\]/g, '');
+  const look = async (field) => {
+    const d = await qcsGQL(store, `query($q: String!) { productVariants(first: 5, query: $q) { edges { node { id sku barcode inventoryItem { id } } } } }`, { q: field + ':"' + q + '"' });
+    return ((d.productVariants && d.productVariants.edges) || []).map(e => e.node).filter(v => qcNormSku(field === 'sku' ? v.sku : v.barcode) === want);
+  };
+  const bySku = await look('sku');
+  if (bySku.length > 1) return { ambiguous: bySku.length + ' variants have SKU ' + sku };
+  if (bySku.length === 1) return { variantId: bySku[0].id, inventoryItemId: bySku[0].inventoryItem && bySku[0].inventoryItem.id, via: 'catalogue SKU' };
+  const byBar = await look('barcode');
+  if (byBar.length > 1) return { ambiguous: byBar.length + ' variants have barcode ' + sku };
+  if (byBar.length === 1) return { variantId: byBar[0].id, inventoryItemId: byBar[0].inventoryItem && byBar[0].inventoryItem.id, via: 'catalogue barcode' };
+  return { none: 'no variant with SKU or barcode ' + sku };
+}
+// another shop with the same order number AND this piece (same SKU, or Dousideh's own link to this row) → cannot tell the shop apart
+async function qcsOtherShops(store, clean, r) {
+  const hits = [], unchecked = [];
+  for (const st of SHOP_STORES) {
+    if (st === store) continue;
+    try {
+      if (isDsh(st)) {
+        const o = (await shopOrders(st)).find(x => String(x.no) === clean);
+        if (o && ((o.items || []).some(i => qcNormSku(i.sku) === qcNormSku(r.sku)) || (o.trkRows || []).some(t => Number(t.row) - 2 === Number(r.order_row_id)))) hits.push(st.name);
+      } else {
+        const d = await shopGQL(st, `query($q: String!) { orders(first: 5, query: $q) { edges { node { name lineItems(first: 100) { edges { node { sku } } } } } } }`, { q: `name:${clean} OR name:#${clean}` });
+        const o = ((d.orders && d.orders.edges) || []).map(e => e.node).find(n => String(n.name || '').replace(/^#/, '') === clean);
+        if (o && o.lineItems.edges.some(e => qcNormSku(e.node.sku) === qcNormSku(r.sku))) hits.push(st.name);
+      }
+    } catch (e) { unchecked.push(st.name); }
+  }
+  return { hits, unchecked };
+}
+// Everything needed for one movement, or a final status. Throws on a Shopify / network failure (→ retry).
+async function qcsResolve(store, r, s) {
+  const clean = String(r.order_no || '').trim().replace(/^#/, '');
+  const d = await qcsGQL(store, QCS_ORDER_Q, { q: `name:${clean} OR name:#${clean}` });
+  const order = ((d.orders && d.orders.edges) || []).map(e => e.node).find(o => String(o.name || '').replace(/^#/, '') === clean);
+  const others = await qcsOtherShops(store, clean, r);
+  if (!order) {
+    if (r.delta < 0) return { status: 'blocked', flagged: true, reason: 'order #' + clean + ' is no longer found in ' + store.name + ' — cannot check fulfilment, −1 NOT made' };
+    return { status: 'excluded', reason: others.hits.length ? 'order #' + clean + ' belongs to ' + others.hits.join(' / ') + ' — only ' + store.name + ' orders move Factory stock'
+      : 'no ' + store.name + ' Shopify order #' + clean + ' — piece not linked to a Shopify order line' };
+  }
+  if (others.hits.length) return { status: 'blocked', flagged: true, reason: 'order #' + clean + ' with SKU ' + r.sku + ' exists in ' + store.name + ' AND ' + others.hits.join(' / ') + ' — cannot tell the shop apart, not moved' };
+  const from = qcsParseFrom(s.ordersFrom);
+  if (r.delta > 0 && isFinite(from) && Date.parse(order.createdAt) < from) return { status: 'excluded', shopify_order_id: order.id, reason: 'order placed ' + order.createdAt + ', before the pre-load cut-off — its Factory stock was already pre-loaded' };
+  const m = qcsMatchLine(order, r.sku);
+  if (m.none) return { status: r.delta < 0 ? 'blocked' : 'excluded', flagged: r.delta < 0, shopify_order_id: order.id, reason: 'SKU ' + r.sku + ' is not on Shopify order #' + clean + ' — piece not linked to a Shopify order line' };
+  const base = { shopify_order_id: order.id, shopify_line_item_id: m.lineItemId };
+  if (m.ambiguous) return Object.assign(base, { status: 'blocked', reason: m.ambiguous + ' — not moved (never guessed)' });
+  if (r.delta < 0) { const g = qcsFulfilGuard(m); if (g) return Object.assign(base, { status: 'blocked', flagged: true, reason: g }); }
+  const loc = await qcsLocation(store);
+  if (loc.error) return Object.assign(base, { status: 'blocked', flagged: true, reason: loc.error });
+  if (r.delta > 0) {   // a +1 only where Shopify will fulfil this piece from: the Factory (an order routed to another location never consumes Factory stock)
+    const as = qcsAssigned(order, m);
+    if (!as.ids.length) return Object.assign(base, { status: 'blocked', flagged: true, reason: 'cannot see which location Shopify assigned this order line to — not moved' });
+    if (as.ids.indexOf(loc.id) === -1) return Object.assign(base, { status: 'excluded', reason: 'Shopify assigned this order line to ' + as.names.join(' / ') + ', not ' + QCS_LOCATION_NAME + ' — Factory stock not touched' });
+  }
+  let v = m.variantId ? m : await qcsCatalogVariant(store, r.sku);
+  if (v.ambiguous) return Object.assign(base, { status: 'blocked', reason: v.ambiguous + ' — not moved (never guessed)' });
+  if (v.none || !v.variantId) return Object.assign(base, { status: 'blocked', reason: (v.none || 'no variant found') + ' — not moved' });
+  if (!v.inventoryItemId) return Object.assign(base, { status: 'blocked', reason: 'variant ' + v.variantId + ' has no inventory item — not moved' });
+  return Object.assign(base, { variant_id: v.variantId, inventory_item_id: v.inventoryItemId, location_id: loc.id, store_name: store.name,
+    via: v.via + (others.unchecked.length ? ' (could not check ' + others.unchecked.join(' / ') + ' for the same order no.)' : '') });
+}
+async function qcsSave(r, patch) { await sbUpdate(QCS_TABLE, r.id, Object.assign({ updated_at: new Date().toISOString() }, patch)); }
+async function qcsRetryLater(r, msg, flag) {
+  const attempts = (Number(r.attempts) || 0) + 1;
+  if (attempts >= QCS_MAX_ATTEMPTS) return qcsSave(r, { status: 'failed', attempts, error: String(msg).slice(0, 500), flagged: true, next_attempt_at: null });
+  return qcsSave(r, { attempts, error: String(msg).slice(0, 500), flagged: !!flag || !!r.flagged, next_attempt_at: new Date(Date.now() + qcsBackoff(attempts)).toISOString() });
+}
+// One queued movement. Movements of one piece are applied strictly in order; the real Shopify total of this piece (sum of done
+// rows) must stay 0 or 1, so a −1 whose +1 never reached Shopify is skipped instead of making the Factory go below the truth.
+async function qcsProcess(r, s) {
+  const line = (await sbFetch('GET', `${QCS_TABLE}?line_ref=eq.${encodeURIComponent(r.line_ref)}&line_seq=not.is.null&select=id,line_seq,status,delta&order=line_seq.asc`)) || [];
+  const earlier = line.filter(x => x.line_seq < r.line_seq);
+  if (earlier.some(x => x.status === 'pending' || x.status === 'failed')) {
+    const why = earlier.some(x => x.status === 'failed') ? 'waiting: an earlier movement of this piece FAILED — retry that one first' : 'waiting for the earlier movement of this piece';
+    return qcsSave(r, { error: why, next_attempt_at: new Date(Date.now() + 600000).toISOString() });
+  }
+  const applied = earlier.filter(x => x.status === 'done').reduce((a, x) => a + (Number(x.delta) || 0), 0);
+  if (applied + Number(r.delta) < 0 || applied + Number(r.delta) > 1) return qcsSave(r, { status: 'skipped', next_attempt_at: null, error: null,
+    reason: r.delta < 0 ? 'nothing to reverse — the earlier +1 was not made (excluded / blocked / cancelled)' : 'this piece is already counted' });
+  const store = qcsStore();
+  if (!store) return qcsSave(r, { status: 'blocked', flagged: true, next_attempt_at: null, reason: 'the "' + QCS_STORE_NAME + '" Shopify store connection is not configured on the server' });
+  let got;
+  if (r.inventory_item_id && r.location_id) got = { inventory_item_id: r.inventory_item_id, location_id: r.location_id, reuse: true };   // a retry sends exactly what the first try sent
+  else {
+    try { got = await qcsResolve(store, r, s); }
+    catch (e) { return qcsRetryLater(r, (r.delta < 0 ? 'fulfilment check failed — NOT reversed, will retry: ' : 'Shopify lookup failed, will retry: ') + e.message, r.delta < 0); }
+    if (got.status) return qcsSave(r, { status: got.status, flagged: !!got.flagged, reason: got.reason, next_attempt_at: null, error: null,
+      shopify_order_id: got.shopify_order_id || null, shopify_line_item_id: got.shopify_line_item_id || null });
+    await qcsSave(r, { shopify_order_id: got.shopify_order_id, shopify_line_item_id: got.shopify_line_item_id, variant_id: got.variant_id,
+      inventory_item_id: got.inventory_item_id, location_id: got.location_id, store_name: got.store_name, reason: 'variant from ' + got.via });
+  }
+  if (r.delta < 0 && got.reuse) {   // re-check fulfilment before every −1 retry
+    try {
+      const d = await qcsGQL(store, QCS_ORDER_Q, { q: `name:${String(r.order_no).replace(/^#/, '')} OR name:#${String(r.order_no).replace(/^#/, '')}` });
+      const order = ((d.orders && d.orders.edges) || []).map(e => e.node).find(o => String(o.name || '').replace(/^#/, '') === String(r.order_no).replace(/^#/, ''));
+      const g = order ? qcsFulfilGuard(qcsMatchLine(order, r.sku)) : 'order no longer found — −1 NOT made';
+      if (g) return qcsSave(r, { status: 'blocked', flagged: true, reason: g, next_attempt_at: null, error: null });
+    } catch (e) { return qcsRetryLater(r, 'fulfilment check failed — NOT reversed, will retry: ' + e.message, true); }
+  }
+  const row = Object.assign({}, r, { inventory_item_id: got.inventory_item_id, location_id: got.location_id });
+  try {
+    const d = await qcsGQL(store, QCS_ADJUST, qcsAdjustVars(row, got.location_id));
+    const res = d && d.inventoryAdjustQuantities;
+    const ue = (res && res.userErrors) || [];
+    if (ue.length) throw new Error('Shopify refused: ' + ue.map(u => u.message).join('; '));
+    if (!res || !res.inventoryAdjustmentGroup) throw new Error('Shopify returned no adjustment');
+    return qcsSave(r, { status: 'done', attempts: (Number(r.attempts) || 0) + 1, error: null, next_attempt_at: null, done_at: new Date().toISOString(),
+      adjustment_group_id: res.inventoryAdjustmentGroup.id || res.inventoryAdjustmentGroup.createdAt || 'done' });
+  } catch (e) { return qcsRetryLater(r, e.message, false); }
+}
+let qcsBusy = false, qcsKickTimer = null;
+function qcsKick(ms) {
+  if (qcsKickTimer) return;
+  qcsKickTimer = setTimeout(() => { qcsKickTimer = null; qcsWork().catch(e => console.error('QC stock worker:', e.message)); }, ms == null ? 1500 : ms);
+  if (qcsKickTimer && qcsKickTimer.unref) qcsKickTimer.unref();
+}
+async function qcsWork() {
+  if (qcsBusy) return { busy: true };
+  qcsBusy = true;
+  try {
+    const s = await qcsActive(); if (!s) return { off: true };
+    const due = (await sbFetch('GET', `${QCS_TABLE}?status=eq.pending&next_attempt_at=lte.${encodeURIComponent(new Date().toISOString())}&select=*&order=id.asc&limit=25`)) || [];
+    for (const r of due) { try { await qcsProcess(r, s); } catch (e) { console.error('QC stock: movement ' + r.movement_key + ' failed to process:', e.message); } }
+    return { processed: due.length };
+  } finally { qcsBusy = false; }
+}
+
+// ---- admin actions (Atelier Settings card; admin only — not in any role's permission list) ----
+async function doQcStockGetSettings() {
+  const s = await qcsSettings(true), ready = await qcsLedgerReady(true), store = qcsStore();
+  let recent = [], counts = {};
+  if (ready) {
+    recent = ((await sbFetch('GET', `${QCS_TABLE}?select=*&order=id.desc&limit=60`)) || []).map(qcsSlim);
+    const all = (await sbFetch('GET', `${QCS_TABLE}?select=status,flagged,delta&order=id.desc&limit=2000`)) || [];
+    all.forEach(r => { counts[r.status] = (counts[r.status] || 0) + 1; if (r.flagged && r.status !== 'failed' && r.status !== 'blocked') counts.flagged = (counts.flagged || 0) + 1; });
+    counts.net = all.filter(r => r.status === 'done').reduce((a, r) => a + (Number(r.delta) || 0), 0);
+  }
+  const from = qcsParseFrom(s.ordersFrom);
+  return { success: true, setupNeeded: !ready, setupMessage: ready ? '' : QCS_SETUP_MSG, storeConfigured: !!store, storeName: QCS_STORE_NAME, locationName: QCS_LOCATION_NAME, apiVersion: QCS_API_VERSION,
+    settings: { enabled: !!s.enabled && ready, enabledSaved: !!s.enabled, ordersFrom: isFinite(from) ? new Date(from).toISOString() : '', includeReadyMade: !!s.includeReadyMade, updatedAt: s.updatedAt || null, updatedBy: s.updatedBy || '' },
+    counts, recent };
+}
+async function doQcStockSetSettings(params) {
+  const cur = await qcsSettings(true), next = Object.assign({}, cur);
+  const on = v => v === true || v === 'true' || v === 1 || v === '1';
+  if (params.enabled !== undefined) next.enabled = on(params.enabled);
+  if (params.includeReadyMade !== undefined) next.includeReadyMade = on(params.includeReadyMade);
+  if (params.ordersFrom !== undefined) {
+    const raw = String(params.ordersFrom || '').trim(), ms = qcsParseFrom(raw);
+    if (raw && !isFinite(ms)) return { success: false, error: 'The cut-off must be a date and time (Kuwait), e.g. 2026-12-28 14:30.' };
+    next.ordersFrom = raw ? new Date(ms).toISOString() : '';
+  }
+  if (next.enabled) {
+    if (!(await qcsLedgerReady(true))) return { success: false, setupNeeded: true, error: QCS_SETUP_MSG };
+    if (!qcsStore()) return { success: false, error: 'No Shopify store connection called "' + QCS_STORE_NAME + '" on the server — it cannot be switched on.' };
+    if (!isFinite(qcsParseFrom(next.ordersFrom))) return { success: false, error: 'Enter the pre-load cut-off first: orders placed BEFORE it were pre-loaded and must never get a +1.' };
+  }
+  next.updatedAt = new Date().toISOString(); next.updatedBy = (params.authenticatedName || params.role || '').toString();
+  await cfgSet(QCS_CFG_KEY, next);
+  qcsCache = next; qcsCacheAt = Date.now();
+  if (cur.enabled && !next.enabled && (await qcsLedgerReady())) {   // switching off: queued movements are cancelled (kept in the log), done ones stay
+    try { await sbFetch('PATCH', `${QCS_TABLE}?status=eq.pending`, { status: 'cancelled', next_attempt_at: null, error: 'switched off by ' + next.updatedBy, updated_at: next.updatedAt }, { Prefer: 'return=minimal' }); }
+    catch (e) { console.error('QC stock: cancelling queued movements failed:', e.message); }
+  }
+  if (next.enabled) qcsKick(500);
+  return doQcStockGetSettings();
+}
+// Retry a FAILED or BLOCKED movement (e.g. after fixing a SKU): only the newest movement of its piece, and only while the
+// piece is still in the state that movement is for — otherwise the next QC action will queue the right one by itself.
+async function doQcStockRetry(params) {
+  if (!(await qcsLedgerReady(true))) return { success: false, error: QCS_SETUP_MSG };
+  if (!(await qcsSettings(true)).enabled) return { success: false, error: 'Switch Factory stock sync on first.' };
+  const id = parseInt(params.id, 10); if (!id) return { success: false, error: 'Invalid movement.' };
+  const r = ((await sbFetch('GET', `${QCS_TABLE}?id=eq.${id}&select=*&limit=1`)) || [])[0];
+  if (!r) return { success: false, error: 'Movement not found.' };
+  if (['failed', 'blocked'].indexOf(r.status) === -1 || r.line_seq == null) return { success: false, error: 'Only a failed or blocked movement can be retried.' };
+  const newer = (await sbFetch('GET', `${QCS_TABLE}?line_ref=eq.${encodeURIComponent(r.line_ref)}&line_seq=not.is.null&select=id,line_seq&order=line_seq.desc&limit=1`)) || [];
+  if (newer[0] && newer[0].id !== r.id) return { success: false, error: 'This piece has a newer movement — retry that one instead.' };
+  const rec = r.order_row_id != null ? ((await sbFetch('GET', `orders?id=eq.${r.order_row_id}&select=id,order_no,sku,is_done,cleanup_at&limit=1`)) || [])[0] : null;
+  const want = rec && qcsLineRef(rec) === r.line_ref ? qcsDesired(rec) : 0;
+  if ((r.delta > 0 ? 1 : 0) !== want) return { success: false, error: 'The piece is no longer ' + (r.delta > 0 ? 'Done' : 'back in rework') + ' — nothing to retry.' };
+  await qcsSave(r, { status: 'pending', attempts: 0, error: null, flagged: false, next_attempt_at: new Date().toISOString(), reason: 'retried by ' + (params.authenticatedName || params.role || 'admin') });
+  qcsKick(200);
+  return { success: true };
+}
+// === R131 QC STOCK END
+if (require.main === module) {   // Release 131: the stock worker runs in the real server only (not when tests require this file)
+  setTimeout(() => qcsWork().catch(e => console.error('QC stock worker:', e.message)), 15000);
+  const _qcsTick = setInterval(() => qcsWork().catch(e => console.error('QC stock worker:', e.message)), 60000);
+  if (_qcsTick.unref) _qcsTick.unref();
+}
 
 // ============================================================
 // MCP SERVER — lets Claude (or any other MCP-compatible tool) work with
