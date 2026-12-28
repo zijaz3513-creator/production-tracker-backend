@@ -295,14 +295,16 @@ const MAX_FABRIC_SLOTS = 6;
 // Which actions each role may call. Admin bypasses this check entirely.
 const ROLE_PERMISSIONS = {
   inventory: ['getOrders', 'handPartsList', 'getOrder', 'getOrderByOrderNo', 'getOrderTimeline', 'orderNotesList', 'orderNoteAdd', 'orderNoteDelete', 'updateOrderDetails', 'updateFabric', 'updateFabricDetails', 'setSkuFabric', 'skuLineSet', 'skuLineRemove', 'skuConfirm', 'fabricStockList', 'updateMachEmb', 'updateHandEmb', 'markDone'],   // Release 117: orderNoteDelete = the same roles that may add a note
-  master: ['getOrders', 'handPartsList', 'getOrder', 'getOrderByOrderNo', 'getOrderTimeline', 'orderNotesList', 'updateTailor', 'sendOrderEmb', 'embReady', 'embMasterReceive', 'masterStart', 'masterPause', 'masterResume', 'masterFinish', 'embConfirmReceivedBack'], // masters can no longer return / reject — only QC rejects · Release 121: + embConfirmReceivedBack (assigned master only, checked server-side)
+  master: ['getOrders', 'handPartsList', 'getOrder', 'getOrderByOrderNo', 'getOrderTimeline', 'orderNotesList', 'updateTailor', 'sendOrderEmb', 'embReady', 'embMasterReceive', 'masterStart', 'masterPause', 'masterResume', 'masterFinish', 'embConfirmReceivedBack', // masters can no longer return / reject — only QC rejects · Release 121: + embConfirmReceivedBack (assigned master only, checked server-side)
+    'fabricRequestSheet', 'fabricSearch', 'fabricRequestCreate', 'fabricRequestMine', 'fabricRequestCancel'],   // Release 132 (Automation #37): fabric requests (own orders only, checked server-side)
   tailor: [
     'getOrders', 'getOrder', 'getOrderByOrderNo', 'getOrderTimeline', 'orderNotesList', 'markDone', 'sendOrderEmb', 'getSamples', 'markSampleDone', 'sendSampleEmb',
     'embConfirmReceivedBack',   // Release 121: the assigned tailor confirms embroidery physically back (order or sample) — checked server-side
     // Aeon Workstation — tailor floor
     'atelierMyOrders', 'atelierStartJob', 'atelierPauseJob', 'atelierResumeJob', 'atelierFinishJob', // tailors can no longer return a job — only QC rejects
     
-    'atelierMechanicCall', 'atelierMyToday', 'atelierMyHistory', 'atelierMyEarnings', 'atelierGetWorkingTimeConfig'
+    'atelierMechanicCall', 'atelierMyToday', 'atelierMyHistory', 'atelierMyEarnings', 'atelierGetWorkingTimeConfig',
+    'fabricRequestSheet', 'fabricSearch', 'fabricRequestCreate', 'fabricRequestMine', 'fabricRequestCancel'   // Release 132 (Automation #37): fabric requests (own orders only, checked server-side)
   ],
   // Aeon Workstation supervisor: APPROVALS ONLY (list, approve, reject,
   // revert & reassign, scan-to-approve). Team today, standard times,
@@ -2490,6 +2492,12 @@ async function routeActionInner(action, params) {
     case 'qcStockGetSettings': return doQcStockGetSettings();
     case 'qcStockSetSettings': return doQcStockSetSettings(params);
     case 'qcStockRetry': return doQcStockRetry(params);
+    // Release 132 (Automation #37): fabric requests -> inventory app (master + tailor in ROLE_PERMISSIONS; admin bypasses; the requester is always the session)
+    case 'fabricRequestSheet': return doFabricRequestSheet(params);
+    case 'fabricSearch': return doFabricSearch(params);
+    case 'fabricRequestCreate': return doFabricRequestCreate(params);
+    case 'fabricRequestMine': return doFabricRequestMine(params);
+    case 'fabricRequestCancel': return doFabricRequestCancel(params);
     default: return { success: false, error: 'Unknown action: ' + action };
   }
 }
@@ -3813,6 +3821,182 @@ async function doFabricStockList() {
     return { success: true, items };
   } catch (e) { return { success: false, error: 'Could not read the Fabric & SKU register: ' + e.message }; }
 }
+// === R132 FABRIC REQUEST START (Automation #37)
+// Masters / tailors ask for fabric here instead of calling the inventory. The request is stored in the INVENTORY APP (hakayah.com/inventory,
+// tables fabric_requests + fabric_request_lines); the inventory person approves / marks Given there, and Given takes the metres out of the
+// Fabric & SKU register server-side. This backend only: reads the register (sheet / search / live stock + shelf, already-taken-out list) and
+// creates / lists / cancels requests in the inventory app server-to-server with the SAME shared key as Automation #31 (env INVENTORY_IMAGE_KEY,
+// header x-inventory-key). Nothing about a request is stored in the tracker, so an inventory failure never leaves anything half-saved.
+// Who asks is ALWAYS the signed-in session (role + name from the token, set by app.all('/api')), never a request parameter.
+// Order rule: master -> the line's master is you; tailor -> the line's tailor is you (the same rule as atelierMyOrders / embConfirmReceivedBack);
+// admin -> any line. Lines removed by a data cleanup are refused; Done lines are refused for master / tailor (admin may still ask).
+// Env: INVENTORY_APP_URL (default https://hakayah.com/inventory) + INVENTORY_IMAGE_KEY. Key unset -> these actions answer a clear message, nothing else changes.
+const FR_REASONS = ['extra', 'remake', 'damage', 'sample', 'order', 'other'];
+const FR_PART_ORDER = { fabric: 0, lining: 1, piping: 2, interfacing: 3, pleats: 4 };   // metre-type parts ticked by default on the request sheet
+function frInvBase() { return (process.env.INVENTORY_APP_URL || 'https://hakayah.com/inventory').trim().replace(/\/+$/, '').replace(/\/api(\/index\.php)?$/i, ''); }
+function frWho(params) {
+  const role = (params.role || '').toString(), name = (params.authenticatedName || '').toString().trim();
+  if (role === 'admin') return { role: 'admin', name: name || 'Admin' };
+  if (role !== 'master' && role !== 'tailor') return { error: 'Only masters and tailors can request fabric here.' };
+  if (!name) return { error: 'Sign in with your own name to request fabric.' };
+  return { role, name: name.slice(0, 80) };
+}
+async function frInvCall(action, body) {
+  const key = process.env.INVENTORY_IMAGE_KEY || '';
+  if (!key) return { ok: false, notSetUp: true, error: 'Fabric requests are not switched on yet (the inventory link is not set up on the tracker). Please call the inventory for now.' };
+  if (!/^https:\/\/[^/\s]+/i.test(frInvBase())) return { ok: false, notSetUp: true, error: 'Fabric requests: INVENTORY_APP_URL must start with https:// (the link key is never sent over plain http).' };
+  const ctl = new AbortController(); const t = setTimeout(() => ctl.abort(), 15000);
+  try {
+    const r = await fetch(frInvBase() + '/api/index.php?action=' + encodeURIComponent(action), { method: 'POST', signal: ctl.signal,
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json', 'x-inventory-key': key }, body: JSON.stringify(body || {}) });
+    const j = await r.json().catch(() => null);
+    if (!j) return { ok: false, error: 'The inventory app did not answer properly (HTTP ' + r.status + '). Nothing was sent – try again.' };
+    if (!r.ok || j.error) return { ok: false, status: r.status, error: r.status === 401 ? 'The inventory app refused the tracker (link key does not match). Nothing was sent – tell the admin.' : (j.error || ('HTTP ' + r.status)) };
+    return { ok: true, data: j };
+  } catch (e) {
+    return { ok: false, down: true, error: 'The inventory app is not reachable right now' + (e && e.name === 'AbortError' ? ' (no answer in 15 s)' : '') + '. Nothing was sent – try again in a minute.' };
+  } finally { clearTimeout(t); }
+}
+const frSkuEq = (a, b) => slipNorm(a) === slipNorm(b);
+// The order line a request is about, with the ownership rule above. { rec } | { error } | { choose: [skus] }
+async function frResolveLine(params, who) {
+  const SEL = 'id,order_no,sku,master,tailor,is_done,cleanup_at,notes';
+  const on = String(params.orderNo || '').replace(/^#/, '').trim(), sku = String(params.sku || '').trim();
+  let rows = [];
+  const row = parseInt(params.row, 10);
+  if (row >= 2) {
+    rows = (await sbFetch('GET', `orders?id=eq.${row - 2}&select=${SEL}&limit=1`)) || [];
+    if (rows[0] && ((on && slipNorm(rows[0].order_no) !== slipNorm(on)) || (sku && !frSkuEq(rows[0].sku, sku)))) rows = [];
+  } else if (on) {
+    rows = (await sbFetch('GET', `orders?order_no=eq.${encodeURIComponent(on)}&select=${SEL}&limit=100`)) || [];
+    if (!rows.length) rows = (await sbFetch('GET', `orders?order_no=eq.${encodeURIComponent('#' + on)}&select=${SEL}&limit=100`)) || [];
+    rows = rows.filter(r => !isBlankOrder_(r) && !r.cleanup_at);
+    if (sku) { const exact = rows.filter(r => frSkuEq(r.sku, sku)); rows = exact.length ? exact : rows.filter(r => slipSkuMatch(r.sku, sku)); }
+  } else return { error: 'No order given.' };
+  if (!rows.length) return { error: 'Order ' + (on || '') + (sku ? ' · SKU ' + sku : '') + ' is not in the Production Tracker.' };
+  const mine = who.role === 'admin' ? rows : rows.filter(r => (who.role === 'master' ? r.master : r.tailor) && String(who.role === 'master' ? r.master : r.tailor).trim() === who.name);
+  if (!mine.length) { const r = rows[0], holder = who.role === 'master' ? r.master : r.tailor;
+    return { error: 'Order ' + r.order_no + ' · SKU ' + (r.sku || '?') + ' is not assigned to you' + (holder ? ' (' + who.role + ' ' + holder + ')' : '') + '. Ask for fabric only for your own orders, or use a request without an order.' }; }
+  let live = mine.filter(r => !r.cleanup_at && (who.role === 'admin' || !r.is_done));
+  if (!live.length) return { error: 'Order ' + mine[0].order_no + ' · SKU ' + (mine[0].sku || '?') + (mine[0].cleanup_at ? ' was removed from the tracker' : ' is already Done') + ' – no fabric request for it.' };
+  if (live.length > 1 && !(row >= 2)) { const notDone = live.filter(r => !r.is_done); if (notDone.length) live = notDone; }
+  if (live.length > 1) return { choose: [...new Set(live.map(r => r.sku))], error: 'Order ' + on + ' has several lines (' + live.map(r => r.sku || '?').join(', ') + ') – use 🧵 Request fabric on the order line itself.' };
+  return { rec: live[0] };
+}
+// What was already taken out of the register for this order (+ same SKU): soft warning only. { uses, error }
+async function frPriorUses(orderNo, sku) {
+  try {
+    const j = await fabRegCall('GET', { resource: 'history', action: 'order_uses', orders: String(orderNo).replace(/^#/, '') });
+    return { uses: (j.uses || []).filter(u => !u.sku || !sku || slipSkuMatch(u.sku, sku)).map(u => ({ at: u.at || null, code: u.code || '', name: u.name || '', qty: Number(u.qty) || 0, unit: u.unit || 'm', sku: u.sku || '', note: u.note || '' })), error: '' };
+  } catch (e) { return { uses: [], error: 'Could not check what was already taken out: ' + e.message }; }
+}
+function frPriorText(uses) {
+  if (!uses || !uses.length) return '';
+  const tot = {}; uses.forEach(u => { tot[u.unit] = Math.round(((tot[u.unit] || 0) + u.qty) * 1000) / 1000; });
+  return Object.entries(tot).map(([u, q]) => q + ' ' + u).join(' + ') + ' already taken out for this order: ' +
+    uses.slice(-6).map(u => ((u.code ? u.code + ' ' : '') + u.name).trim() + ' ' + u.qty + ' ' + u.unit + (u.at ? ' (' + String(u.at).slice(0, 10) + ')' : '')).join('; ');
+}
+// register stock item -> what a request line / search hit shows
+function frItem(f) {
+  return { fabricId: Number(f.id), code: f.code || '', name: f.name || '', colour: f.color_name || '', unit: f.unit || 'm', category: f.category || 'fabric',
+    stock: f.stock == null ? null : Math.round((Number(f.stock) || 0) * 1000) / 1000, shelf: (f.storage_location || '').toString().trim() };
+}
+async function frRegFabrics() {
+  const inv = await doGetFabricInventory();
+  const fabs = (_fabRegRaw && _fabRegRaw.fabrics) || null;
+  return fabs && !inv.error ? { fabs } : { error: inv.error || 'Could not read the Fabric & SKU register.' };
+}
+// fabricRequestSheet: the SKU's fabric lines for ONE order line (same register sheet + live stock as the Telegram slip / Fabrics · SKU popup)
+async function doFabricRequestSheet(params) {
+  const who = frWho(params); if (who.error) return { success: false, error: who.error };
+  const ln = await frResolveLine(params, who); if (ln.error) return { success: false, error: ln.error, choose: ln.choose };
+  const rec = ln.rec;
+  const [f, prior, mine] = await Promise.all([doSkuFabrics({ sku: rec.sku }), frPriorUses(rec.order_no, rec.sku),
+    frInvCall('fabric_req_mine', { requester_name: who.name, requester_role: who.role }).catch(() => ({ ok: false }))]);
+  const pieces = Math.max(1, Number(typeof atelierQtyFromNotes === 'function' ? atelierQtyFromNotes(rec.notes) : 1) || 1);
+  const lines = (f.lines || []).map(l => ({ part: l.part, component: l.component, linked: !!l.linked, fabricId: l.linked ? Number(l.id) : null, code: l.code || '', name: l.name || '',
+    colour: l.color || '', perPiece: Number(l.qty) || 0, metres: Math.round((Number(l.qty) || 0) * pieces * 1000) / 1000, unit: l.unit || 'm', stock: l.stock == null ? null : Number(l.stock), shelf: l.shelf || '',
+    tick: !!l.linked && FR_PART_ORDER[l.component] !== undefined && (Number(l.qty) || 0) > 0 }));
+  const open = mine.ok ? (mine.data.requests || []).filter(r => ['pending', 'approved'].includes(r.status) && slipNorm(r.orderNo) === slipNorm(rec.order_no) && frSkuEq(r.sku, rec.sku))
+    .map(r => ({ code: r.code, status: r.status, created: r.created })) : [];
+  return { success: true, row: rec.id + 2, orderNo: rec.order_no, sku: rec.sku, pieces, sheetFound: !!(f.success && f.found), regError: f.success ? '' : (f.error || 'Could not read the Fabric & SKU register.'),
+    lines, alreadyTakenOut: prior.uses, alreadyText: frPriorText(prior.uses), alreadyError: prior.error, openRequests: open, inventoryReady: !!(process.env.INVENTORY_IMAGE_KEY || '') };
+}
+// fabricSearch: register stock items by code / QR no. / name (read-only, max 20) for a request without an order sheet
+async function doFabricSearch(params) {
+  const who = frWho(params); if (who.error) return { success: false, error: who.error };
+  const raw = String(params.q || '').trim().slice(0, 60);
+  if (!raw) return { success: true, items: [] };
+  const R = await frRegFabrics(); if (R.error) return { success: false, error: 'Could not read the Fabric & SKU register: ' + R.error };
+  const s = raw.toLowerCase(), qr = /^(?:qr\s*)?#?\s*(\d+)$/i.exec(raw);
+  const isEmb = f => /^extra embroidered fabric back from abdullah/i.test(String(f.notes || '').trim());
+  const score = f => {
+    const code = String(f.code || '').trim().toLowerCase(), hay = [f.code, f.name, f.color_name, f.fabric_type, f.storage_location].map(x => String(x || '').toLowerCase()).join(' ');
+    if (code && code === s) return 0; if (qr && Number(f.id) === Number(qr[1])) return 0; if (code.startsWith(s)) return 1;
+    return s.split(/\s+/).every(w => hay.includes(w)) ? 2 : 9;
+  };
+  const hits = R.fabs.filter(f => !isEmb(f)).map(f => [score(f), f]).filter(([sc]) => sc < 9)
+    .sort((a, b) => a[0] - b[0] || String(a[1].name + a[1].color_name).localeCompare(String(b[1].name + b[1].color_name)));
+  return { success: true, items: hits.slice(0, 20).map(([, f]) => frItem(f)), more: hits.length > 20 };
+}
+// fabricRequestCreate: { row | orderNo [+ sku] (optional), reason, note, requestKey, lines: [{ fabricId, metres, component? }] }
+async function doFabricRequestCreate(params) {
+  const who = frWho(params); if (who.error) return { success: false, error: who.error };
+  if (!(process.env.INVENTORY_IMAGE_KEY || '')) return { success: false, error: (await frInvCall('fabric_req_create', {})).error };
+  const reason = String(params.reason || '').trim();
+  if (!FR_REASONS.includes(reason)) return { success: false, error: 'Pick a reason.' };
+  const inLines = Array.isArray(params.lines) ? params.lines : [];
+  if (!inLines.length) return { success: false, error: 'Tick at least one fabric line.' };
+  if (inLines.length > 20) return { success: false, error: 'Too many lines (max 20).' };
+  // the order line (optional), with the ownership rule
+  let rec = null;
+  if (parseInt(params.row, 10) >= 2 || String(params.orderNo || '').replace(/^#/, '').trim()) {
+    const ln = await frResolveLine(params, who); if (ln.error) return { success: false, error: ln.error, choose: ln.choose };
+    rec = ln.rec;
+  }
+  // each line is snapshotted from the REGISTER (never from what the phone sent): code / name / colour / unit / shelf at request time
+  const R = await frRegFabrics(); if (R.error) return { success: false, error: 'Could not read the Fabric & SKU register (' + R.error + '). Nothing was sent – try again.' };
+  const byId = {}; R.fabs.forEach(f => { byId[Number(f.id)] = f; });
+  const lines = [];
+  for (let i = 0; i < inLines.length; i++) {
+    const l = inLines[i] || {}, fid = parseInt(l.fabricId, 10), m = Math.round((parseFloat(l.metres) || 0) * 1000) / 1000;
+    if (!(fid > 0) || !byId[fid]) return { success: false, error: 'Line ' + (i + 1) + ': that fabric is not in the Fabric & SKU register (QR ' + (l.fabricId || '?') + ').' };
+    if (!(m > 0)) return { success: false, error: 'Line ' + (i + 1) + ': enter the metres (above 0).' };
+    if (m > 1000) return { success: false, error: 'Line ' + (i + 1) + ': too many metres.' };
+    const it = frItem(byId[fid]);
+    lines.push({ fabric_id: fid, qty: m, code: it.code, name: it.name, colour: it.colour, unit: it.unit, shelf: it.shelf, component: String(l.component || '').slice(0, 30) || null });
+  }
+  let warning = '';
+  if (rec) { const p = await frPriorUses(rec.order_no, rec.sku); warning = frPriorText(p.uses).slice(0, 500); }
+  // request_key: one per sheet open on the phone (double tap / retry = same key = same request), namespaced by who is asking
+  const ck = String(params.requestKey || '');
+  const requestKey = 'trk-' + crypto.createHash('sha256').update(who.role + '|' + who.name + '|' + (/^[A-Za-z0-9_-]{8,64}$/.test(ck) ? ck : crypto.randomBytes(16).toString('hex'))).digest('hex').slice(0, 40);
+  const body = { request_key: requestKey, requester_name: who.name, requester_role: who.role, order_no: rec ? String(rec.order_no).replace(/^#/, '') : null, sku: rec ? rec.sku : null,
+    reason, note: String(params.note || '').trim().slice(0, 500), warning, lines };
+  const r = await frInvCall('fabric_req_create', body);
+  if (!r.ok) return { success: false, error: r.error };
+  const req = r.data.request || {};
+  if (rec && !r.data.duplicate) logOrderEvent({ orderId: rec.id, orderNo: rec.order_no, sku: rec.sku }, 'fabric',
+    'Fabric requested from inventory: ' + (req.code || 'request') + ' — ' + lines.map(l => ((l.code ? l.code + ' ' : '') + l.name + ' ' + l.colour).trim() + ' ' + l.qty + ' ' + l.unit).join(', ') + ' (reason: ' + reason + ')', who.name);
+  return { success: true, request: req, duplicate: !!r.data.duplicate };
+}
+async function doFabricRequestMine(params) {
+  const who = frWho(params); if (who.error) return { success: false, error: who.error };
+  const r = await frInvCall('fabric_req_mine', { requester_name: who.name, requester_role: who.role });
+  if (!r.ok) return { success: false, error: r.error, notSetUp: !!r.notSetUp };
+  return { success: true, requests: r.data.requests || [] };
+}
+async function doFabricRequestCancel(params) {
+  const who = frWho(params); if (who.error) return { success: false, error: who.error };
+  const id = String(params.id || '').trim(); if (!id) return { success: false, error: 'Which request?' };
+  const r = await frInvCall('fabric_req_cancel', { id, requester_name: who.name, requester_role: who.role });   // inventory: only your own, only while pending
+  if (!r.ok) return { success: false, error: r.error };
+  const req = r.data.request || {};
+  if (req.orderNo && !r.data.already) logOrderEvent({ orderNo: req.orderNo, sku: req.sku || null }, 'fabric', 'Fabric request ' + (req.code || '') + ' cancelled by ' + who.name, who.name);
+  return { success: true, request: req, already: !!r.data.already };
+}
+// === R132 FABRIC REQUEST END
+
 async function doEmbExtraFabric(params) {
   const rowsIn = (Array.isArray(params.rows) ? params.rows : []).map(x => parseInt(x, 10)).filter(x => x > 1);
   const who = (params.authenticatedName || params.role || 'Admin').toString();
