@@ -3833,6 +3833,28 @@ async function doFabricStockList() {
 // Env: INVENTORY_APP_URL (default https://hakayah.com/inventory) + INVENTORY_IMAGE_KEY. Key unset -> these actions answer a clear message, nothing else changes.
 const FR_REASONS = ['extra', 'remake', 'damage', 'sample', 'order', 'other'];
 const FR_PART_ORDER = { fabric: 0, lining: 1, piping: 2, interfacing: 3, pleats: 4 };   // metre-type parts ticked by default on the request sheet
+// Release 133 (Automation #38): masters / tailors ask ONLY from an open order of theirs (no free request); admin keeps the free request.
+// A request may carry ONE voice note { mime, seconds, data = base64 without "data:" prefix } recorded on the phone; checked here, then forwarded
+// to the inventory app (voice_mime / voice_seconds / voice_b64), which stores it with the request. Raw audio 1 KB .. 1.5 MB, seconds 1..75.
+const FR_NO_ORDER_MSG = 'Request fabric from your open order — tap 🧵 on the order.';   // Release 133 (Automation #38)
+const FR_VOICE_MIMES = ['audio/webm', 'audio/mp4', 'audio/ogg', 'audio/mpeg', 'audio/wav'];   // Release 133 (Automation #38)
+const FR_VOICE_MIN = 1024, FR_VOICE_MAX = 1536 * 1024, FR_VOICE_SECONDS_MAX = 75;   // Release 133 (Automation #38): bytes of RAW audio; seconds = client-reported, sanity only
+// Release 133 (Automation #38): { voice: null } (none) | { voice: { mime, seconds, b64 } } | { error } — an invalid voice note sends NOTHING.
+function frVoice(v) {
+  if (v == null || v === '' || v === false) return { voice: null };
+  if (typeof v !== 'object' || Array.isArray(v)) return { error: 'Voice note is not valid – delete it and record again. Nothing was sent.' };
+  const mime = String(v.mime || '').split(';')[0].trim().toLowerCase();
+  if (!FR_VOICE_MIMES.includes(mime)) return { error: 'Voice note: this phone recorded a sound format the inventory cannot take (' + (mime.slice(0, 40) || 'unknown') + '). Delete it and type the note instead. Nothing was sent.' };
+  const data = typeof v.data === 'string' ? v.data : '';
+  if (data.length > Math.ceil(FR_VOICE_MAX / 3) * 4) return { error: 'Voice note is too big (max 1.5 MB, about 60 seconds) – record a shorter one. Nothing was sent.' };
+  if (!data || data.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(data)) return { error: 'Voice note did not arrive complete – delete it and record again. Nothing was sent.' };
+  const bytes = Buffer.from(data, 'base64').length;
+  if (bytes < FR_VOICE_MIN) return { error: 'Voice note is empty or too short – record again. Nothing was sent.' };
+  if (bytes > FR_VOICE_MAX) return { error: 'Voice note is too big (max 1.5 MB, about 60 seconds) – record a shorter one. Nothing was sent.' };
+  const seconds = Math.round(Number(v.seconds));
+  if (!(seconds >= 1 && seconds <= FR_VOICE_SECONDS_MAX)) return { error: 'Voice note length is not valid (1–' + FR_VOICE_SECONDS_MAX + ' seconds) – record again. Nothing was sent.' };
+  return { voice: { mime, seconds, b64: data } };
+}
 function frInvBase() { return (process.env.INVENTORY_APP_URL || 'https://hakayah.com/inventory').trim().replace(/\/+$/, '').replace(/\/api(\/index\.php)?$/i, ''); }
 function frWho(params) {
   const role = (params.role || '').toString(), name = (params.authenticatedName || '').toString().trim();
@@ -3876,7 +3898,7 @@ async function frResolveLine(params, who) {
   if (!rows.length) return { error: 'Order ' + (on || '') + (sku ? ' · SKU ' + sku : '') + ' is not in the Production Tracker.' };
   const mine = who.role === 'admin' ? rows : rows.filter(r => (who.role === 'master' ? r.master : r.tailor) && String(who.role === 'master' ? r.master : r.tailor).trim() === who.name);
   if (!mine.length) { const r = rows[0], holder = who.role === 'master' ? r.master : r.tailor;
-    return { error: 'Order ' + r.order_no + ' · SKU ' + (r.sku || '?') + ' is not assigned to you' + (holder ? ' (' + who.role + ' ' + holder + ')' : '') + '. Ask for fabric only for your own orders, or use a request without an order.' }; }
+    return { error: 'Order ' + r.order_no + ' · SKU ' + (r.sku || '?') + ' is not assigned to you' + (holder ? ' (' + who.role + ' ' + holder + ')' : '') + '. Ask for fabric only for your own orders.' }; }   // Release 133 (Automation #38): no "request without an order" for master / tailor any more
   let live = mine.filter(r => !r.cleanup_at && (who.role === 'admin' || !r.is_done));
   if (!live.length) return { error: 'Order ' + mine[0].order_no + ' · SKU ' + (mine[0].sku || '?') + (mine[0].cleanup_at ? ' was removed from the tracker' : ' is already Done') + ' – no fabric request for it.' };
   if (live.length > 1 && !(row >= 2)) { const notDone = live.filter(r => !r.is_done); if (notDone.length) live = notDone; }
@@ -3939,9 +3961,12 @@ async function doFabricSearch(params) {
     .sort((a, b) => a[0] - b[0] || String(a[1].name + a[1].color_name).localeCompare(String(b[1].name + b[1].color_name)));
   return { success: true, items: hits.slice(0, 20).map(([, f]) => frItem(f)), more: hits.length > 20 };
 }
-// fabricRequestCreate: { row | orderNo [+ sku] (optional), reason, note, requestKey, lines: [{ fabricId, metres, component? }] }
+// fabricRequestCreate: { row | orderNo [+ sku] (optional for admin ONLY), reason, note, requestKey, lines: [{ fabricId, metres, component? }], voice? }   (Release 133 (Automation #38): order-only for master / tailor + voice)
 async function doFabricRequestCreate(params) {
   const who = frWho(params); if (who.error) return { success: false, error: who.error };
+  const hasOrder = parseInt(params.row, 10) >= 2 || !!String(params.orderNo || '').replace(/^#/, '').trim();   // Release 133 (Automation #38)
+  if (!hasOrder && who.role !== 'admin') return { success: false, error: FR_NO_ORDER_MSG };   // Release 133 (Automation #38): master / tailor need an open order of theirs
+  const vc = frVoice(params.voice); if (vc.error) return { success: false, error: vc.error };   // Release 133 (Automation #38): checked before anything is read or sent
   if (!(process.env.INVENTORY_IMAGE_KEY || '')) return { success: false, error: (await frInvCall('fabric_req_create', {})).error };
   const reason = String(params.reason || '').trim();
   if (!FR_REASONS.includes(reason)) return { success: false, error: 'Pick a reason.' };
@@ -3950,7 +3975,7 @@ async function doFabricRequestCreate(params) {
   if (inLines.length > 20) return { success: false, error: 'Too many lines (max 20).' };
   // the order line (optional), with the ownership rule
   let rec = null;
-  if (parseInt(params.row, 10) >= 2 || String(params.orderNo || '').replace(/^#/, '').trim()) {
+  if (hasOrder) {   // Release 133 (Automation #38): same test as before, computed once above
     const ln = await frResolveLine(params, who); if (ln.error) return { success: false, error: ln.error, choose: ln.choose };
     rec = ln.rec;
   }
@@ -3973,11 +3998,12 @@ async function doFabricRequestCreate(params) {
   const requestKey = 'trk-' + crypto.createHash('sha256').update(who.role + '|' + who.name + '|' + (/^[A-Za-z0-9_-]{8,64}$/.test(ck) ? ck : crypto.randomBytes(16).toString('hex'))).digest('hex').slice(0, 40);
   const body = { request_key: requestKey, requester_name: who.name, requester_role: who.role, order_no: rec ? String(rec.order_no).replace(/^#/, '') : null, sku: rec ? rec.sku : null,
     reason, note: String(params.note || '').trim().slice(0, 500), warning, lines };
+  if (vc.voice) Object.assign(body, { voice_mime: vc.voice.mime, voice_seconds: vc.voice.seconds, voice_b64: vc.voice.b64 });   // Release 133 (Automation #38)
   const r = await frInvCall('fabric_req_create', body);
   if (!r.ok) return { success: false, error: r.error };
   const req = r.data.request || {};
   if (rec && !r.data.duplicate) logOrderEvent({ orderId: rec.id, orderNo: rec.order_no, sku: rec.sku }, 'fabric',
-    'Fabric requested from inventory: ' + (req.code || 'request') + ' — ' + lines.map(l => ((l.code ? l.code + ' ' : '') + l.name + ' ' + l.colour).trim() + ' ' + l.qty + ' ' + l.unit).join(', ') + ' (reason: ' + reason + ')', who.name);
+    'Fabric requested from inventory: ' + (req.code || 'request') + ' — ' + lines.map(l => ((l.code ? l.code + ' ' : '') + l.name + ' ' + l.colour).trim() + ' ' + l.qty + ' ' + l.unit).join(', ') + ' (reason: ' + reason + ')' + (vc.voice ? ' with voice note' : ''), who.name);   // Release 133 (Automation #38): "with voice note"
   return { success: true, request: req, duplicate: !!r.data.duplicate };
 }
 async function doFabricRequestMine(params) {
