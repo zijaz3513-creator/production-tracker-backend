@@ -296,7 +296,8 @@ const MAX_FABRIC_SLOTS = 6;
 const ROLE_PERMISSIONS = {
   inventory: ['getOrders', 'handPartsList', 'getOrder', 'getOrderByOrderNo', 'getOrderTimeline', 'orderNotesList', 'orderNoteAdd', 'orderNoteDelete', 'updateOrderDetails', 'updateFabric', 'updateFabricDetails', 'setSkuFabric', 'skuLineSet', 'skuLineRemove', 'skuConfirm', 'fabricStockList', 'updateMachEmb', 'updateHandEmb', 'markDone'],   // Release 117: orderNoteDelete = the same roles that may add a note
   master: ['getOrders', 'handPartsList', 'getOrder', 'getOrderByOrderNo', 'getOrderTimeline', 'orderNotesList', 'updateTailor', 'sendOrderEmb', 'embReady', 'embMasterReceive', 'masterStart', 'masterPause', 'masterResume', 'masterFinish', 'embConfirmReceivedBack', // masters can no longer return / reject — only QC rejects · Release 121: + embConfirmReceivedBack (assigned master only, checked server-side)
-    'fabricRequestSheet', 'fabricSearch', 'fabricRequestCreate', 'fabricRequestMine', 'fabricRequestCancel'],   // Release 132 (Automation #37): fabric requests (own orders only, checked server-side)
+    'fabricRequestSheet', 'fabricSearch', 'fabricRequestCreate', 'fabricRequestMine', 'fabricRequestCancel',   // Release 132 (Automation #37): fabric requests (own orders only, checked server-side)
+    'sampleReqLinks', 'sampleReqCreate', 'sampleReqMine', 'sampleReqCancel'],   // Release 136 (Automation #48): sample requests (own requests / own open orders + design samples only, checked server-side)
   tailor: [
     'getOrders', 'getOrder', 'getOrderByOrderNo', 'getOrderTimeline', 'orderNotesList', 'markDone', 'sendOrderEmb', 'getSamples', 'markSampleDone', 'sendSampleEmb',
     'embConfirmReceivedBack',   // Release 121: the assigned tailor confirms embroidery physically back (order or sample) — checked server-side
@@ -304,7 +305,8 @@ const ROLE_PERMISSIONS = {
     'atelierMyOrders', 'atelierStartJob', 'atelierPauseJob', 'atelierResumeJob', 'atelierFinishJob', // tailors can no longer return a job — only QC rejects
     
     'atelierMechanicCall', 'atelierMyToday', 'atelierMyHistory', 'atelierMyEarnings', 'atelierGetWorkingTimeConfig',
-    'fabricRequestSheet', 'fabricSearch', 'fabricRequestCreate', 'fabricRequestMine', 'fabricRequestCancel'   // Release 132 (Automation #37): fabric requests (own orders only, checked server-side)
+    'fabricRequestSheet', 'fabricSearch', 'fabricRequestCreate', 'fabricRequestMine', 'fabricRequestCancel',   // Release 132 (Automation #37): fabric requests (own orders only, checked server-side)
+    'sampleReqLinks', 'sampleReqCreate', 'sampleReqMine', 'sampleReqCancel'   // Release 136 (Automation #48): sample requests (own requests / own open orders + design samples only, checked server-side)
   ],
   // Aeon Workstation supervisor: APPROVALS ONLY (list, approve, reject,
   // revert & reassign, scan-to-approve). Team today, standard times,
@@ -2498,6 +2500,12 @@ async function routeActionInner(action, params) {
     case 'fabricRequestCreate': return doFabricRequestCreate(params);
     case 'fabricRequestMine': return doFabricRequestMine(params);
     case 'fabricRequestCancel': return doFabricRequestCancel(params);
+    // Release 136 (Automation #48): sample requests -> inventory app (master + tailor in ROLE_PERMISSIONS; admin bypasses; sampleReqAll is admin only, checked again inside)
+    case 'sampleReqLinks': return doSampleReqLinks(params);
+    case 'sampleReqCreate': return doSampleReqCreate(params);
+    case 'sampleReqMine': return doSampleReqMine(params);
+    case 'sampleReqCancel': return doSampleReqCancel(params);
+    case 'sampleReqAll': return doSampleReqAll(params);
     default: return { success: false, error: 'Unknown action: ' + action };
   }
 }
@@ -4037,6 +4045,139 @@ async function doFabricRequestCancel(params) {
   return { success: true, request: req, already: !!r.data.already };
 }
 // === R132 FABRIC REQUEST END
+// === R136 SAMPLE REQUEST START (Automation #48)
+// Release 136 (Automation #48): sample tracking. A master / tailor / admin asks the INVENTORY for a sample (voice note, or a typed note when the
+// phone cannot record; an empty request is refused), optionally linked to one of their OPEN order lines or design samples. Like the fabric requests
+// (R132 above) NOTHING is stored in the tracker: the request lives in the inventory app (table sample_requests), which allots the piece by barcode
+// scan (stock -1 + Shopify, exactly like a manual sample), sets due = allotted + 3 h, and takes it back by scan (stock +1 + Shopify).
+// Same shared key + call as the fabric requests (frInvCall: env INVENTORY_IMAGE_KEY -> header x-inventory-key, https only); who asks is ALWAYS the
+// signed-in session (role + name from the token), never a request parameter — the inventory lists / cancels by that name + role only.
+// Completion trigger: the linked order line is Done (orders.is_done — QC approve / Mark Done / Shopify fulfilment) or removed by a data cleanup
+// (orders.cleanup_at), or the linked design sample is Done (design_samples.is_done — Mark sample done), or the linked row no longer exists.
+// The tracker checks that whenever the requester's phone (or the admin's Samples-out list) asks, and stamps it ONCE in the inventory
+// (sample_req_itemdone); the return is then due at min(allotted + 3 h, that stamp). srReturnState() is the one rule for "buzz now".
+const SR_SAY_IT_MSG = 'Record a voice note saying which sample you need — or type it in the note.';
+const SR_SNOOZE_MAX_MIN = 15;   // the phone may snooze the Return-sample alert for at most 15 minutes, never for good while it is overdue
+function srWho(params) {
+  const role = (params.role || '').toString(), name = (params.authenticatedName || '').toString().trim();
+  if (role === 'admin') return { role: 'admin', name: (name || 'Admin').slice(0, 80) };
+  if (role !== 'master' && role !== 'tailor') return { error: 'Only masters, tailors and admin can request a sample here.' };
+  if (!name) return { error: 'Sign in with your own name to request a sample.' };
+  return { role, name: name.slice(0, 80) };
+}
+async function srInvCall(action, body) {
+  const r = await frInvCall(action, body);
+  if (!r.ok && r.notSetUp) return Object.assign({}, r, { error: String(r.error || '').replace(/^Fabric requests/, 'Sample requests') });
+  return r;
+}
+const srMs = v => { const t = v ? Date.parse(v) : NaN; return isNaN(t) ? null : t; };
+// The ONE buzz rule (pure): only an allotted sample buzzes, from min(due, itemDone) on. { buzz, phase: closed | out | overdue, reason: time | done, returnAt, overdueMs, msLeft }
+function srReturnState(req, nowMs) {
+  if (!req || req.status !== 'allotted') return { buzz: false, phase: 'closed', reason: null, returnAt: null, overdueMs: 0, msLeft: null };
+  const due = srMs(req.due), done = srMs(req.itemDone);
+  const at = due == null ? done : done == null ? due : Math.min(due, done);
+  if (at == null) return { buzz: false, phase: 'out', reason: null, returnAt: null, overdueMs: 0, msLeft: null };
+  const reason = done != null && (due == null || done <= due) ? 'done' : 'time';
+  if (nowMs >= at) return { buzz: true, phase: 'overdue', reason, returnAt: new Date(at).toISOString(), overdueMs: nowMs - at, msLeft: 0 };
+  return { buzz: false, phase: 'out', reason, returnAt: new Date(at).toISOString(), overdueMs: 0, msLeft: at - nowMs };
+}
+// Completion check for allotted, linked, not yet stamped requests: read is_done in the tracker, stamp the finished ones once. -> number stamped
+async function srStampDone(reqs) {
+  const open = (reqs || []).filter(r => r && r.status === 'allotted' && r.link && !r.itemDone);
+  const oIds = [...new Set(open.filter(r => r.link.kind === 'order' && r.link.orderId != null).map(r => parseInt(r.link.orderId, 10)).filter(x => x >= 0))];
+  const dIds = [...new Set(open.filter(r => r.link.kind === 'design' && r.link.designId != null).map(r => parseInt(r.link.designId, 10)).filter(x => x >= 0))];
+  if (!oIds.length && !dIds.length) return 0;
+  try {
+    const [os, ds] = await Promise.all([oIds.length ? sbFetch('GET', `orders?id=in.(${oIds.join(',')})&select=id,is_done,cleanup_at`) : [], dIds.length ? sbFetch('GET', `design_samples?id=in.(${dIds.join(',')})&select=id,is_done`) : []]);
+    if (!Array.isArray(os) || !Array.isArray(ds)) return 0;   // a failed read never counts as "Done"
+    const oBy = {}, dBy = {}; os.forEach(o => { oBy[o.id] = o; }); ds.forEach(d => { dBy[d.id] = d; });
+    const finished = open.filter(r => { if (r.link.kind === 'order') { const o = oBy[parseInt(r.link.orderId, 10)]; return !o || o.is_done === true || !!o.cleanup_at; }
+      const d = dBy[parseInt(r.link.designId, 10)]; return !d || d.is_done === true; });
+    if (!finished.length) return 0;
+    const s = await srInvCall('sample_req_itemdone', { ids: finished.map(r => r.id) });
+    return s.ok ? (Number(s.data.stamped) || 0) : 0;
+  } catch (e) { console.error('sample requests: completion check failed:', e.message); return 0; }
+}
+// The link a request is about, with the ownership rule of the fabric requests: master -> master is you; tailor -> tailor is you; admin -> any.
+// { kind: 'order', row } (orders: row = id + 2) | { kind: 'design', row } (design_samples: row = id + 1). Done / removed lines are refused.
+async function srResolveLink(link, who) {
+  const kind = link && link.kind, row = parseInt(link && link.row, 10);
+  const mine = r => who.role === 'admin' || String((who.role === 'master' ? r.master : r.tailor) || '').trim() === who.name;
+  if (kind === 'order') {
+    if (!(row >= 2)) return { error: 'That order line is not valid.' };
+    const r = ((await sbFetch('GET', `orders?id=eq.${row - 2}&select=id,order_no,sku,master,tailor,is_done,cleanup_at&limit=1`)) || [])[0];
+    if (!r || r.cleanup_at) return { error: 'That order line is not in the Production Tracker any more.' };
+    if (!mine(r)) return { error: 'Order ' + r.order_no + ' · SKU ' + (r.sku || '?') + ' is not assigned to you. Link only your own open orders.' };
+    if (r.is_done) return { error: 'Order ' + r.order_no + ' · SKU ' + (r.sku || '?') + ' is already Done – no sample for it.' };
+    const on = String(r.order_no || '').replace(/^#/, '');
+    return { body: { link_kind: 'order', order_id: r.id, order_no: on, sku: r.sku || '', link_label: 'Order ' + on + (r.sku ? ' · ' + r.sku : '') }, line: { orderId: r.id, orderNo: r.order_no, sku: r.sku } };
+  }
+  if (kind === 'design') {
+    if (!(row >= 1)) return { error: 'That design sample is not valid.' };
+    const d = ((await sbFetch('GET', `design_samples?id=eq.${row - 1}&select=id,code,name,master,tailor,is_done&limit=1`)) || [])[0];
+    if (!d) return { error: 'That design sample is not in the Production Tracker any more.' };
+    if (!mine(d)) return { error: 'Design sample ' + (d.code || d.name || '') + ' is not assigned to you. Link only your own open samples.' };
+    if (d.is_done) return { error: 'Design sample ' + (d.code || d.name || '') + ' is already Done – no sample for it.' };
+    return { body: { link_kind: 'design', design_id: d.id, design_code: d.code || '', link_label: 'Design sample ' + [d.code, d.name].filter(Boolean).join(' · ') } };
+  }
+  return { error: 'Link an order or a design sample — or none.' };
+}
+// sampleReqLinks: my OPEN order lines + design samples to link a request to (master: master column; tailor: tailor column; admin: none — free request,
+// or the 📦 button on any order card)
+async function doSampleReqLinks(params) {
+  const who = srWho(params); if (who.error) return { success: false, error: who.error };
+  if (who.role === 'admin') return { success: true, orders: [], designs: [] };
+  const col = who.role === 'master' ? 'master' : 'tailor', nm = encodeURIComponent(who.name);
+  const [os, ds] = await Promise.all([sbFetch('GET', `orders?${col}=eq.${nm}&is_done=eq.false&select=id,order_no,sku,cleanup_at&order=id.desc&limit=200`), sbFetch('GET', `design_samples?${col}=eq.${nm}&is_done=eq.false&select=id,code,name&order=id.desc&limit=100`)]);
+  return { success: true, orders: (os || []).filter(o => !o.cleanup_at && !isBlankOrder_(o)).map(o => ({ row: o.id + 2, orderNo: String(o.order_no || '').replace(/^#/, ''), sku: o.sku || '' })),
+    designs: (ds || []).map(d => ({ row: d.id + 1, code: d.code || '', name: d.name || '' })) };
+}
+// sampleReqCreate: { note, voice?, requestKey, link?: { kind: 'order' | 'design', row } }
+async function doSampleReqCreate(params) {
+  const who = srWho(params); if (who.error) return { success: false, error: who.error };
+  const vc = frVoice(params.voice); if (vc.error) return { success: false, error: vc.error };
+  const note = String(params.note || '').trim().slice(0, 500);
+  if (!vc.voice && note.length < 2) return { success: false, error: SR_SAY_IT_MSG };
+  if (!(process.env.INVENTORY_IMAGE_KEY || '')) return { success: false, error: (await srInvCall('sample_req_create', {})).error };
+  let link = { body: {}, line: null };
+  if (params.link && params.link.kind) { link = await srResolveLink(params.link, who); if (link.error) return { success: false, error: link.error }; }
+  const ck = String(params.requestKey || '');
+  const requestKey = 'trs-' + crypto.createHash('sha256').update(who.role + '|' + who.name + '|' + (/^[A-Za-z0-9_-]{8,64}$/.test(ck) ? ck : crypto.randomBytes(16).toString('hex'))).digest('hex').slice(0, 40);
+  const body = Object.assign({ request_key: requestKey, requester_name: who.name, requester_role: who.role, note }, link.body);
+  if (vc.voice) Object.assign(body, { voice_mime: vc.voice.mime, voice_seconds: vc.voice.seconds, voice_b64: vc.voice.b64 });
+  const r = await srInvCall('sample_req_create', body);
+  if (!r.ok) return { success: false, error: r.error };
+  const req = r.data.request || {};
+  if (link.line && !r.data.duplicate) logOrderEvent(link.line, 'sample', 'Sample requested from inventory: ' + (req.code || 'request') + ' — ' + (vc.voice ? 'by voice note' + (note ? ' + note "' + note.slice(0, 120) + '"' : '') : 'note "' + note.slice(0, 120) + '"'), who.name);
+  return { success: true, request: req, duplicate: !!r.data.duplicate };
+}
+// sampleReqMine: my requests (the inventory filters by the session's name + role) + which of MY samples must come back now (buzz)
+async function doSampleReqMine(params) {
+  const who = srWho(params); if (who.error) return { success: false, error: who.error };
+  let r = await srInvCall('sample_req_mine', { requester_name: who.name, requester_role: who.role });
+  if (!r.ok) return { success: false, error: r.error, notSetUp: !!r.notSetUp };
+  if (await srStampDone(r.data.requests)) { const again = await srInvCall('sample_req_mine', { requester_name: who.name, requester_role: who.role }); if (again.ok) r = again; }
+  const nowMs = Date.now(), requests = r.data.requests || [];
+  const buzz = requests.map(q => Object.assign({ id: q.id, code: q.code, item: q.item || null, sample: q.sample || null, link: q.link || null, allotted: q.allotted || null, locName: q.locName || null }, srReturnState(q, nowMs))).filter(x => x.buzz);
+  return { success: true, requests, buzz, now: nowMs, snoozeMaxMin: SR_SNOOZE_MAX_MIN };
+}
+async function doSampleReqCancel(params) {
+  const who = srWho(params); if (who.error) return { success: false, error: who.error };
+  const id = String(params.id || '').trim(); if (!id) return { success: false, error: 'Which request?' };
+  const r = await srInvCall('sample_req_cancel', { id, requester_name: who.name, requester_role: who.role });   // inventory: only your own, only while waiting
+  if (!r.ok) return { success: false, error: r.error };
+  return { success: true, request: r.data.request || {}, already: !!r.data.already };
+}
+// sampleReqAll: ADMIN only — every open request + 30 days of closed ones, overdue flagged (the tracker admin's Samples-out list)
+async function doSampleReqAll(params) {
+  if ((params.role || '').toString() !== 'admin') return { success: false, error: 'Only admin sees every sample.' };
+  let r = await srInvCall('sample_req_all', {});
+  if (!r.ok) return { success: false, error: r.error, notSetUp: !!r.notSetUp };
+  if (await srStampDone(r.data.requests)) { const again = await srInvCall('sample_req_all', {}); if (again.ok) r = again; }
+  const nowMs = Date.now();
+  return { success: true, requests: (r.data.requests || []).map(q => Object.assign({}, q, { state: srReturnState(q, nowMs) })), now: nowMs };
+}
+// === R136 SAMPLE REQUEST END
 
 async function doEmbExtraFabric(params) {
   const rowsIn = (Array.isArray(params.rows) ? params.rows : []).map(x => parseInt(x, 10)).filter(x => x > 1);
