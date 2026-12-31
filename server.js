@@ -330,7 +330,7 @@ const ROLE_PERMISSIONS = {
   // Same access as Admin, except it cannot delete orders/samples or remove
   // staff — those three stay Admin-only.
   fulfillment: [
-    'getOrders', 'handPartsList', 'getOrder', 'getOrderByOrderNo', 'getOrderTimeline', 'orderNotesList', 'orderNoteAdd', 'orderNoteDelete', 'addOrder', 'updateOrderDetails',   // Release 139: updateOrderDetails may not change the order type (checked in doUpdateOrderDetails)
+    'getOrders', 'handPartsList', 'getOrder', 'getOrderByOrderNo', 'getOrderTimeline', 'orderNotesList', 'addOrder', 'updateOrderDetails',   // Release 139: updateOrderDetails may not change the order type (checked in doUpdateOrderDetails) · Release 141 (Automation #55): 'orderNoteAdd', 'orderNoteDelete' removed (notes read-only; updateOrderDetails may not change the note)
     // Release 139 (Automation #53): updateFabric, updateFabricDetails, setSkuFabric, skuLineSet, skuLineRemove, skuConfirm, updateMachEmb, updateHandEmb
     // and setEmbPerson removed: Admin decides fabric / ready-made / embroidery (clear refusal in checkPermission). Fulfillment keeps master + tailor and QC.
     'updateMaster', 'updateTailor',
@@ -2191,6 +2191,10 @@ function checkPermission(action, role) {
   // Release 139 (Automation #53): Admin decides fabric / ready-made / embroidery — Fulfillment is refused even when it calls the action directly.
   if (role === 'fulfillment' && ['updateFabric', 'updateFabricDetails', 'setSkuFabric', 'skuLineSet', 'skuLineRemove', 'skuConfirm', 'updateMachEmb', 'updateHandEmb', 'setEmbPerson'].indexOf(action) !== -1) {
     return { success: false, adminOnly: true, error: "Only Admin decides fabric, ready-made and embroidery. Fulfillment can choose the master and tailor for an alteration, or send a ready-made piece to QC." };
+  }
+  // Release 141 (Automation #55): Fulfillment reads order notes (orderNotesList) but cannot add or delete them. Shopify comments / notes unchanged.
+  if (role === 'fulfillment' && (action === 'orderNoteAdd' || action === 'orderNoteDelete')) {
+    return { success: false, adminOnly: true, notesReadOnly: true, error: 'Only Admin and Inventory can add or delete order notes. Fulfillment can read them.' };
   }
 
   const allowed = ROLE_PERMISSIONS[role];
@@ -5492,6 +5496,15 @@ async function doDeleteOrder(params) {
 }
 
 
+// === R141 NOTES READ-ONLY START
+// Release 141 (Automation #55), Zeeshan 2026-12-31: "In the fulfillment section they shouldn't have the ability to change the notes" (order notes only;
+// Shopify comments stay). Fulfillment may still save the other order details (updateOrderDetails) but only with the note exactly as stored: compared
+// after line-ending normalisation + trim (the editor trims), and on a match the STORED note is written back unchanged. A save without a notes value
+// keeps the stored note. orderNoteAdd / orderNoteDelete are refused in checkPermission. Admin, Inventory and every other caller: no change.
+const R141_NOTE_MSG = 'Only Admin and Inventory can change the order note. Fulfillment can save the other details but must leave the note as it is. Reload to see the current note.';
+function r141NoteNorm(v) { return String(v == null ? '' : v).replace(/\r\n?/g, '\n').trim(); }
+// === R141 NOTES READ-ONLY END
+
 // Edit an order's details exactly as they were entered when it was added (used by the "needs alteration" flow).
 async function doUpdateOrderDetails(params) {
   const row = parseRow(params);
@@ -5506,9 +5519,11 @@ async function doUpdateOrderDetails(params) {
   const urgentDate = urgent ? (params.urgentDate || '').toString() : '';
   if (urgent && !urgentDate) return { success: false, error: 'Urgent orders require a "Produce by" date.' };
   if (params.role === 'fulfillment') {   // Release 139 (Automation #53): the order type decides machine / hand embroidery — Admin only
-    const cur = ((await sbFetch('GET', `orders?id=eq.${row - 2}&select=order_type&limit=1`)) || [])[0];
+    const cur = ((await sbFetch('GET', `orders?id=eq.${row - 2}&select=order_type,notes&limit=1`)) || [])[0];   // Release 141: + notes
     if (!cur) return { success: false, error: 'Order not found.' };
     if ((cur.order_type || 'Simple') !== orderType) return { success: false, adminOnly: true, error: 'Only Admin can change the order type (Simple / Machine / Hand embroidery).' };
+    if (params.notes != null && r141NoteNorm(params.notes) !== r141NoteNorm(cur.notes)) return { success: false, adminOnly: true, notesReadOnly: true, error: R141_NOTE_MSG };   // Release 141 (Automation #55)
+    params = Object.assign({}, params, { notes: cur.notes == null ? '' : String(cur.notes) });   // Release 141: the stored note is written back unchanged
   }
   const t = k => (params[k] || '').toString();
   await sbUpdate('orders', row - 2, {
