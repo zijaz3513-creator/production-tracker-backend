@@ -2609,6 +2609,28 @@ function buildOrderRowArray(rec, inQC, workMs, pausedReason, noteCount) {
 // Set FABRIC_REGISTER_URL on Render, e.g. https://yourdomain.com/fab/api.php
 let _fabInvCache = { at: 0, data: null };
 let _fabRegRaw = null;
+// === R142 FABRIC PARTS START
+// Release 142 (Automation #56): EVERY fabric-type part of a SKU sheet (main + every secondary fabric, lining, piping, interfacing, pleats), in sheet
+// order, INCLUDING parts not linked to a stock item (linked:false, stock:null) and parts FUSS marked "no barcode" (noBarcode:true). The tracker's
+// Orders screen uses it to show "Partial" (amber) instead of a green "Available" when any part is short, at 0, not linked or has no barcode.
+// skus[] (main + secondary only, linked only) is left exactly as it was for every older caller. Buttons / elastic / embroidery thread are not fabric.
+// alts only on a line that is short (stock < need or 0) - the same "ok" rule as the page (fabAltLine) - to keep the payload small.
+const R142_PART_COMPONENTS = ['fabric', 'lining', 'piping', 'interfacing', 'pleats'];
+const R142_PART_LABEL = { lining: 'Lining', piping: 'Piping', interfacing: 'Interfacing', pleats: 'Pleats' };
+function r142Parts(s, stock, altsOf) {
+  const missRaw = String(s.fabric_missing || '').split(',').map(x => x.trim()).filter(Boolean);
+  let fi = 0;
+  return (s.materials || []).filter(m => R142_PART_COMPONENTS.indexOf(m.component) !== -1).map(m => {
+    const isFab = m.component === 'fabric', first = isFab && fi++ === 0;
+    const key = isFab ? (first ? 'main' : 'secondary') : m.component;
+    const f = m.fabric_id ? stock[m.fabric_id] : null;
+    const need = Number(m.quantity) || 0, st = f ? (Number(f.stock) || 0) : null;
+    return { part: isFab ? (first ? 'Main fabric' : 'Secondary fabric') : R142_PART_LABEL[m.component], key, linked: !!f, noBarcode: missRaw.indexOf(key) !== -1,
+      id: f ? Number(f.id) : null, code: f ? (f.code || '') : '', name: f ? (f.name || m.material || '') : (m.material || ''), color: f ? (f.color_name || m.color_name || '') : (m.color_name || ''),
+      need, stock: st, unit: (f && f.unit) || m.unit || 'm', alts: f && !(st >= need && st > 0) ? altsOf(f) : [] };
+  });
+}
+// === R142 FABRIC PARTS END
 async function doGetFabricInventory() {
   const base = (process.env.FABRIC_REGISTER_URL || 'https://hakayah.com/fab/api.php').trim();
   if (!base) return { success: true, configured: false, skus: {} };
@@ -2628,7 +2650,7 @@ async function doGetFabricInventory() {
       const mainId = f.parent_id && stock[f.parent_id] ? Number(f.parent_id) : Number(f.id);
       return (j.fabrics || []).filter(x => !isEmb(x) && Number(x.id) !== Number(f.id) && (Number(x.id) === mainId || Number(x.parent_id) === mainId)).map(altOut);
     };
-    const skus = {}, missing = {};
+    const skus = {}, missing = {}, parts = {};   // Release 142 (Automation #56): parts = every fabric-type line (r142Parts)
     const MISS_LABEL = { main: 'Main fabric', secondary: 'Secondary fabric', lining: 'Lining', piping: 'Piping', pleats: 'Pleats' };
     (j.skus || []).forEach(s => {
       // Release 86: parts marked "no barcode" in FUSS (Fabric & SKU register update 37) - labels must not print
@@ -2642,8 +2664,9 @@ async function doGetFabricInventory() {
         return { id: Number(f.id), code: f.code || '', name: f.name || m.material || '', color: f.color_name || m.color_name || '', need: Number(m.quantity) || 0, stock: Number(f.stock) || 0, unit: f.unit || m.unit || 'm', alts: altsOf(f) };
       });
       skus[String(s.sku || '').toLowerCase().replace(/\s+/g, '')] = lines;
+      parts[String(s.sku || '').toLowerCase().replace(/\s+/g, '')] = r142Parts(s, stock, altsOf);   // Release 142 (Automation #56)
     });
-    const data = { success: true, configured: true, skus, missing, fetchedAt: new Date().toISOString() };
+    const data = { success: true, configured: true, skus, missing, parts, fetchedAt: new Date().toISOString() };   // Release 142 (Automation #56): + parts
     _fabRegRaw = j;   // Release 97: kept for skuFabrics
     _fabInvCache = { at: Date.now(), data };
     return data;
