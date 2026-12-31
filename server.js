@@ -330,10 +330,12 @@ const ROLE_PERMISSIONS = {
   // Same access as Admin, except it cannot delete orders/samples or remove
   // staff — those three stay Admin-only.
   fulfillment: [
-    'getOrders', 'handPartsList', 'getOrder', 'getOrderByOrderNo', 'getOrderTimeline', 'orderNotesList', 'orderNoteAdd', 'orderNoteDelete', 'addOrder', 'updateOrderDetails', 'updateFabric', 'updateFabricDetails', 'setSkuFabric', 'skuLineSet', 'skuLineRemove', 'skuConfirm',
-    'updateMachEmb', 'updateHandEmb', 'updateMaster', 'updateTailor',
+    'getOrders', 'handPartsList', 'getOrder', 'getOrderByOrderNo', 'getOrderTimeline', 'orderNotesList', 'orderNoteAdd', 'orderNoteDelete', 'addOrder', 'updateOrderDetails',   // Release 139: updateOrderDetails may not change the order type (checked in doUpdateOrderDetails)
+    // Release 139 (Automation #53): updateFabric, updateFabricDetails, setSkuFabric, skuLineSet, skuLineRemove, skuConfirm, updateMachEmb, updateHandEmb
+    // and setEmbPerson removed: Admin decides fabric / ready-made / embroidery (clear refusal in checkPermission). Fulfillment keeps master + tailor and QC.
+    'updateMaster', 'updateTailor',
     'masterStart', 'masterPause', 'masterResume', 'masterFinish', 'masterReturn',
-    'setEmbPerson', 'driverList', 'driverPickup', 'driverAssign', 'embAdminReceive', 'embBatch', 'abdBatches', 'embUndoFinish', 'fabricStockList', 'embExtraFabric', 'shopList', 'shopOrder', 'shopFulfil', 'shopComment', 'shopNote', 'shopTags', 'shopEmail', 'embReady', 'embMasterReceive', 'embAssignWorker',
+    'driverList', 'driverPickup', 'driverAssign', 'embAdminReceive', 'embBatch', 'abdBatches', 'embUndoFinish', 'fabricStockList', 'embExtraFabric', 'shopList', 'shopOrder', 'shopFulfil', 'shopComment', 'shopNote', 'shopTags', 'shopEmail', 'embReady', 'embMasterReceive', 'embAssignWorker',   // Release 139: 'setEmbPerson' (Abdullah / Asif) removed from the start of this line
     'markDone', 'undoMarkDone', 'updateUrgent', 'atelierJobsForLine',
     'getSamples', 'addSample', 'assignSampleTailor', 'assignSampleMaster',
     'markSampleDone', 'undoSampleDone', 'sendSampleEmb', 'receiveSampleEmb', 'embConfirmReceivedBack',   // Release 121
@@ -2186,6 +2188,10 @@ function checkPermission(action, role) {
   if (action === 'getOrders' || action === 'getFabricInventory' || action === 'skuFabrics' || action === 'rmdStock' || action === 'rmdWhere' || action === 'getSamples' || action === 'getSkuImages' || action === 'getSkuImage' || action === 'getSampleRefImage') return role === 'driver' ? { success: false, error: 'Not allowed.' } : null;
   // Release 129 (Automation #32): getSampleRefImage = same gate as getSamples / getSkuImages (every role but driver); setSampleRefImage = designer (list) + admin
   if (role === 'admin') return null;
+  // Release 139 (Automation #53): Admin decides fabric / ready-made / embroidery — Fulfillment is refused even when it calls the action directly.
+  if (role === 'fulfillment' && ['updateFabric', 'updateFabricDetails', 'setSkuFabric', 'skuLineSet', 'skuLineRemove', 'skuConfirm', 'updateMachEmb', 'updateHandEmb', 'setEmbPerson'].indexOf(action) !== -1) {
+    return { success: false, adminOnly: true, error: "Only Admin decides fabric, ready-made and embroidery. Fulfillment can choose the master and tailor for an alteration, or send a ready-made piece to QC." };
+  }
 
   const allowed = ROLE_PERMISSIONS[role];
   if (!allowed) return { success: false, error: 'Unknown role: ' + role };
@@ -2351,7 +2357,7 @@ async function routeActionInner(action, params) {
     case 'orderNoteDelete': return doOrderNoteDelete(params); // Release 117
     case 'dousidehPing': return { success: true, sendsBack: DOUSIDEH_ENABLED };
     case 'dousidehOrderEvents': return doDousidehOrderEvents(params);
-    case 'addOrder': return doAddOrder(params);
+    case 'addOrder': return r139AddOrder(params);   // Release 139 (Automation #53): = doAddOrder; for Fulfillment the order type also sets the embroidery columns here
     case 'updateFabric': return doUpdateFabric(params);
     case 'updateFabricDetails': return doUpdateFabricDetails(params);
     case 'updateMachEmb': return doUpdateMachEmb(params);
@@ -3455,6 +3461,21 @@ async function doAddOrder(params) {
   pushShopifyUpdate(orderNo, `Order added to production — awaiting fabric check (SKU ${sku})`);
 
   return { success: true, row: created.id + 2, srNo };
+}
+
+// Release 139 (Automation #53): Fulfillment is refused updateMachEmb / updateHandEmb, but Add order is still theirs: the order type chosen there (what the
+// customer bought: Simple / Machine / Hand embroidery) is written to the embroidery columns HERE, with the same values the page's applyOrderTypeEmb and
+// the MCP add_order write (NEED for the chosen kind, SKIP for the other). Other roles: unchanged (the page writes them, as before).
+async function r139AddOrder(params) {
+  const result = await doAddOrder(params);
+  if (!result || !result.success || (params && params.role) !== 'fulfillment') return result;
+  const type = (params.orderType || '').toString().trim(), ts = embStampNow();
+  try {
+    await doUpdateMachEmb({ row: result.row, value: (type === 'Machine Embroidery' ? 'NEED|' : 'SKIP|') + ts });
+    await doUpdateHandEmb({ row: result.row, value: (type === 'Hand Embroidery' ? 'NEED|' : 'SKIP|') + ts });
+    result.embFromType = true;
+  } catch (e) { console.error('Release 139 addOrder embroidery from order type failed:', e.message); }
+  return result;
 }
 
 const FABRIC_STATUSES = [
@@ -5459,6 +5480,11 @@ async function doUpdateOrderDetails(params) {
   const urgent = (params.urgent === 'Yes');
   const urgentDate = urgent ? (params.urgentDate || '').toString() : '';
   if (urgent && !urgentDate) return { success: false, error: 'Urgent orders require a "Produce by" date.' };
+  if (params.role === 'fulfillment') {   // Release 139 (Automation #53): the order type decides machine / hand embroidery — Admin only
+    const cur = ((await sbFetch('GET', `orders?id=eq.${row - 2}&select=order_type&limit=1`)) || [])[0];
+    if (!cur) return { success: false, error: 'Order not found.' };
+    if ((cur.order_type || 'Simple') !== orderType) return { success: false, adminOnly: true, error: 'Only Admin can change the order type (Simple / Machine / Hand embroidery).' };
+  }
   const t = k => (params[k] || '').toString();
   await sbUpdate('orders', row - 2, {
     garment_type: garmentType, order_type: orderType, notes: t('notes'),
