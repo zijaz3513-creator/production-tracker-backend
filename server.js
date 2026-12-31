@@ -2408,13 +2408,13 @@ async function routeActionInner(action, params) {
     case 'embResume': return doEmbResume(params);
     case 'embFinish': return doEmbFinish(params);
     case 'embReturn': return doEmbReturn(params);
-    case 'updateMaster': return doUpdateMaster(params);
+    case 'updateMaster': return r140FulAssign(params, doUpdateMaster);   // Release 140 (Automation #54): Fulfillment only on a ready-made alteration line
     case 'masterStart': return doMasterStart(params);
     case 'masterPause': return doMasterPause(params);
     case 'masterResume': return doMasterResume(params);
     case 'masterFinish': return doMasterFinish(params);
-    case 'masterReturn': return doMasterReturn(params);
-    case 'updateTailor': return doUpdateTailor(params);
+    case 'masterReturn': return r140FulAssign(params, doMasterReturn);   // Release 140: unassigns the master — same rule for Fulfillment
+    case 'updateTailor': return r140FulAssign(params, doUpdateTailor);   // Release 140
     case 'markDone': return doMarkDone(params);
     case 'readyMadeList': return doReadyMadeList();
     case 'readyMadeFindByCode': return doReadyMadeFindByCode(params);
@@ -5000,6 +5000,31 @@ async function doUpdateHandEmb(params) {
   if (value.startsWith('NEED|')) notifyHandDesk('Hand embroidery needed', 'Order ' + (await getOrderNo(row)) + ' needs hand embroidery.');
   return { success: true };
 }
+
+// === R140 FULFILLMENT ASSIGN GUARD START
+// Release 140 (Automation #54), Zeeshan 2026-12-31: "The option of choosing a master and tailor for the fulfillment should only come once the admin has
+// selected an item is ready-made from factory or stock. If it is not, they should not get the option to edit."
+// Fulfillment may change the master / tailor (updateMaster, updateTailor, masterReturn = unassign) ONLY on a line Admin marked Ready Made (Factory / Stock)
+// WITH alteration. Exact marker (doUpdateFabric value 'Available' + rmTag): fabric_status === 'Available' AND fabric_source === 'RM:Stock' | 'RM:Factory'.
+// Read from the database at the moment of the call, so a line Admin un-marked after Fulfillment opened the picker is refused. Other roles: no change.
+const R140_FUL_ASSIGN_MSG = 'This line is not marked Ready Made (Factory / Stock) with alteration by Admin, so Fulfillment cannot change its master or tailor. Only Admin can. Reload to see the line as it is now.';
+function r140IsRmAlt(rec) {
+  return !!rec && rec.fabric_status === 'Available' && (rec.fabric_source === 'RM:Stock' || rec.fabric_source === 'RM:Factory');
+}
+async function r140FulAssignGuard(params) {
+  if (!params || params.role !== 'fulfillment') return null;
+  const row = parseRow(params);
+  if (!row) return { success: false, error: 'Invalid row.' };
+  const rec = ((await sbFetch('GET', `orders?id=eq.${row - 2}&select=id,fabric_status,fabric_source&limit=1`)) || [])[0];
+  if (!rec) return { success: false, error: 'Order not found.' };
+  if (r140IsRmAlt(rec)) return null;
+  return { success: false, adminOnly: true, notReadyMadeAlt: true, error: R140_FUL_ASSIGN_MSG };
+}
+async function r140FulAssign(params, handler) {
+  const refused = await r140FulAssignGuard(params);
+  return refused || handler(params);
+}
+// === R140 FULFILLMENT ASSIGN GUARD END
 
 async function doUpdateMaster(params) {
   const row = parseRow(params);
