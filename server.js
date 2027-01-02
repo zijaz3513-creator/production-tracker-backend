@@ -2322,8 +2322,11 @@ function describeAction(action, p, result) {
     case 'masterReturn': return ['cutting', `Returned by master ${result.master || ''} — ${result.reason}; back to unassigned`];
     case 'updateMaster':
       return p.master ? ['cutting', `In cutting — assigned to Master: ${p.master}`] : ['cutting', 'Master unassigned'];
-    case 'updateTailor':
-      return p.tailor ? ['tailoring', `Assigned to Tailor: ${p.tailor}`] : ['tailoring', 'Tailor unassigned'];
+    case 'updateTailor': {
+      const cj = (result && result.cancelledJobs) || [];   // Release 146 (Automation #65): Admin cancelled the blocking job in the same action
+      const cx = cj.length ? ` — ${cj.map(j => `${j.tailor}'s job (${j.status === 'pending' ? 'waiting for QC' : 'in progress'})`).join(', ')} cancelled, no piece pay` : '';
+      return p.tailor ? ['tailoring', `Assigned to Tailor: ${p.tailor}${cj.length ? ' (reassigned)' : ''}${cx}`] : ['tailoring', `Tailor unassigned${cx}`];
+    }
     case 'markDone': return ['done', 'Marked Done — production complete'];
     case 'undoMarkDone': return ['reopened', 'Done status undone — order reopened'];
     case 'updateUrgent':
@@ -2439,7 +2442,8 @@ async function routeActionInner(action, params) {
     case 'masterResume': return doMasterResume(params);
     case 'masterFinish': return doMasterFinish(params);
     case 'masterReturn': return r140FulAssign(params, doMasterReturn);   // Release 140: unassigns the master — same rule for Fulfillment
-    case 'updateTailor': return r140FulAssign(params, doUpdateTailor);   // Release 140
+    case 'updateTailor': return r140FulAssign(params, r146UpdateTailor);   // Release 140 · Release 146 (Automation #65): = doUpdateTailor unless Admin confirmed cancelling the blocking job
+    case 'tailorReassignCheck': return r146ReassignCheck(params);   // Release 146: read-only, Admin only (in no role's permission list)
     case 'markDone': return doMarkDone(params);
     case 'readyMadeList': return doReadyMadeList();
     case 'readyMadeFindByCode': return doReadyMadeFindByCode(params);
@@ -5273,14 +5277,81 @@ async function tailorReassignGuard(id, tailor) {
   const rec = ((await sbFetch('GET', `orders?id=eq.${id}&select=order_no,sku,tailor&limit=1`)) || [])[0];
   if (!rec || !rec.order_no || !rec.sku || (rec.tailor || '') === tailor) return null;
   const jobs = (await sbFetch('GET', `atelier_jobs?order_no=eq.${encodeURIComponent(rec.order_no)}&sku=eq.${encodeURIComponent(rec.sku)}&status=in.(active,pending)&select=id,tailor,status`)) || [];
-  const other = jobs.find(j => j.tailor !== tailor);
+  const others = jobs.filter(j => j.tailor !== tailor), other = others[0];   // Release 146 (Automation #65): every blocking job is listed (blockedJobs)
   if (!other) return null;
   const st = other.status === 'pending' ? 'waiting for QC' : 'in progress';
-  return { success: false, jobBlocked: { tailor: other.tailor, status: other.status },
+  return { success: false, jobBlocked: { tailor: other.tailor, status: other.status }, blockedJobs: others.map(j => ({ id: j.id, tailor: j.tailor, status: j.status })),
     error: `Tailor ${other.tailor} has this order line ${st} — it cannot be ${tailor ? 'reassigned' : 'unassigned'} now. ` +
       (other.status === 'pending' ? 'Let QC approve / reject it first' : `Let ${other.tailor} finish it (then QC)`) + `, or ask the admin to cancel ${other.tailor}'s job (Workstation → Find job → Cancel).` };
 }
 // === R126 REASSIGN GUARD END
+
+// === R146 ADMIN CANCEL-AND-REASSIGN START
+// Release 146 (Automation #65), Zeeshan 2027-01-02 (live, as Admin): "Tailor Abid has this order line in progress — it cannot be unassigned now ..."
+// Admin may unassign / reassign a tailor whose job on the line is active or waiting for QC: the app asks first (naming the tailor + status), and on
+// "yes" sends cancelJob:true + cancelJobIds ("id:status" of EVERY job it showed). Here, in ONE action:
+//   1. role must be admin (from the session, never from the browser); without the flag, or for any other role, doUpdateTailor runs exactly as
+//      before (Release 126 guard -> jobBlocked + the old message), so an old frontend / Fulfillment / master / MCP assign_tailor stay blocked;
+//   2. the blocking jobs are read again: if they are not exactly the ones Admin confirmed (a job finished, went to QC, a new one started) nothing is
+//      changed and jobBlocked comes back with changed:true so the app asks again with the new status; if no job blocks any more (QC approved it
+//      meanwhile) the assignment runs normally and nothing is cancelled;
+//   3. the new tailor is checked BEFORE anything is cancelled (unknown tailor -> nothing changes);
+//   4. each job is cancelled with the Workstation "Find job → Cancel" code (atelierCancelJobCore): cancelled, timer stopped, pay 0. If a cancel fails
+//      the tailor is NOT changed (and the response says which job, if any, was already cancelled);
+//   5. then the normal doUpdateTailor runs (timeline "Tailor unassigned — Abid's job (in progress) cancelled, no piece pay" with the actor via
+//      describeAction). If that fails after the cancel, the response says so clearly (partial:true, cancelledJobs) — the job stays cancelled.
+function r146Wants(params) { const v = params && params.cancelJob; return v === true || v === 'true' || v === 1 || v === '1'; }
+function r146Keys(v) {
+  const a = Array.isArray(v) ? v : (v == null ? '' : String(v)).split(',');
+  return a.map(x => String(x).trim()).filter(Boolean).sort();
+}
+const r146Word = st => st === 'pending' ? 'waiting for QC' : 'in progress';
+async function r146ReassignCheck(params) {
+  if (params.role !== 'admin') return { success: false, error: 'Only the admin can do this.' };
+  const row = parseRow(params);
+  if (!row) return { success: false, error: 'Invalid row.' };
+  const g = await tailorReassignGuard(row - 2, (params.tailor || '').toString());
+  return { success: true, jobBlocked: g && g.jobBlocked ? g.jobBlocked : null, blockedJobs: (g && g.blockedJobs) || [], message: g ? g.error : '' };
+}
+async function r146UpdateTailor(params) {
+  if (!r146Wants(params)) return doUpdateTailor(params);
+  const plain = Object.assign({}, params); delete plain.cancelJob; delete plain.cancelJobIds;
+  if (params.role !== 'admin') return doUpdateTailor(plain);   // only Admin may cancel a tailor's job this way — others: exactly as before
+  const row = parseRow(params);
+  if (!row) return { success: false, error: 'Invalid row.' };
+  const tailor = (params.tailor || '').toString(), verb = tailor ? 'reassigned to ' + tailor : 'unassigned';
+  const g = await tailorReassignGuard(row - 2, tailor);
+  if (!g) return Object.assign(await doUpdateTailor(plain), { cancelledJobs: [] });   // nothing blocks any more (e.g. QC approved it meanwhile)
+  if (!g.jobBlocked) return g;
+  const jobs = g.blockedJobs || [];
+  const want = r146Keys(params.cancelJobIds), have = jobs.map(j => j.id + ':' + j.status).sort();
+  if (want.join(',') !== have.join(',')) {
+    return Object.assign({}, g, { changed: true, error: 'The job on this line changed since you confirmed (now: ' +
+      jobs.map(j => j.tailor + ' — ' + r146Word(j.status)).join(', ') + '). Nothing was changed — confirm again.' });
+  }
+  if (tailor && (await getActiveStaffNames('tailor')).indexOf(tailor) === -1) return { success: false, error: 'Unknown tailor: ' + tailor };
+  const cancelled = [];
+  for (const j of jobs) {
+    let c;
+    try { c = await atelierCancelJobCore({ jobId: j.id, role: params.role, authenticatedName: params.authenticatedName }, ` by the admin to ${tailor ? 'reassign the line to ' + tailor : 'unassign the tailor'} (was ${r146Word(j.status)}; no piece pay)`); }
+    catch (e) { c = { success: false, error: e.message || String(e) }; }
+    if (!c || !c.success) {
+      return { success: false, partial: cancelled.length > 0, cancelledJobs: cancelled,
+        error: `Could not cancel ${j.tailor}'s job (${(c && c.error) || 'unknown error'}). ` +
+          (cancelled.length ? cancelled.map(x => x.tailor + "'s job").join(', ') + ' WAS cancelled (no pay). ' : '') + 'The tailor was NOT changed — reload and try again.' };
+    }
+    cancelled.push({ id: j.id, tailor: j.tailor, status: j.status });
+  }
+  let r;
+  try { r = await doUpdateTailor(plain); } catch (e) { r = { success: false, error: e.message || String(e) }; }
+  if (!r || !r.success) {
+    return Object.assign({}, r, { success: false, partial: true, cancelledJobs: cancelled,
+      error: `${cancelled.map(x => x.tailor + "'s job").join(', ')} WAS cancelled (no pay), but the tailor could not be ${verb}: ${(r && r.error) || 'unknown error'}. ` +
+        'The job stays cancelled — save the tailor again.' });
+  }
+  return Object.assign(r, { cancelledJobs: cancelled });
+}
+// === R146 ADMIN CANCEL-AND-REASSIGN END
 
 // ── DATA CLEANUP (admin): close stale / duplicate / mistaken orders without counting them as real production ──
 const CLEANUP_REASONS = ['Duplicate order', 'Old / already delivered', 'Entered by mistake', 'Test order', 'Other'];
@@ -7157,7 +7228,12 @@ async function doAtelierJobsForLine(params) {
 // Cancels a stray job (active or pending) that's blocking a line, without
 // touching payroll — only jobs that were never approved can be cancelled,
 // so a completed/paid job can't accidentally be erased this way.
-async function doAtelierCancelJob(params) {
+async function doAtelierCancelJob(params) { return atelierCancelJobCore(params, ''); }
+// Release 146 (Automation #65): the Workstation "Find job → Cancel" body, shared with Admin's unassign / reassign (r146UpdateTailor). Same result as
+// before: status 'cancelled', timer stopped (run_since null), pay_amount 0 (payroll counts only pending / approved jobs, QC lists only pending), one
+// timeline line with the actor. New: the write only hits a job that is STILL active / pending (conditional PATCH), so a job QC approved a moment ago
+// is never turned into an unpaid cancelled one.
+async function atelierCancelJobCore(params, why) {
   const id = parseInt(params.jobId, 10);
   if (!id) return { success: false, error: 'Invalid job id.' };
   const rows = await sbFetch('GET', `atelier_jobs?id=eq.${id}&select=status,order_no,sku,tailor&limit=1`);
@@ -7166,9 +7242,10 @@ async function doAtelierCancelJob(params) {
   if (job.status !== 'active' && job.status !== 'pending') {
     return { success: false, error: 'Only an active or pending job can be cancelled.' };
   }
-  await sbUpdate('atelier_jobs', id, { status: 'cancelled', run_since: null, pay_amount: 0 });
-  logLineEvent(job.order_no, job.sku, 'tailoring', `Tailoring job by ${job.tailor} cancelled`, actorOf(params));
-  return { success: true };
+  const hit = await sbFetch('PATCH', `atelier_jobs?id=eq.${id}&status=in.(active,pending)`, { status: 'cancelled', run_since: null, pay_amount: 0 }, { Prefer: 'return=representation' });
+  if (Array.isArray(hit) && !hit.length) return { success: false, error: 'Only an active or pending job can be cancelled.' };
+  logLineEvent(job.order_no, job.sku, 'tailoring', `Tailoring job by ${job.tailor} cancelled${why || ''}`, actorOf(params));
+  return { success: true, job: { id, tailor: job.tailor, status: job.status } };
 }
 
 // ---- Supervisor/admin: team status ----
