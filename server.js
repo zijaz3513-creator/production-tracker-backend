@@ -445,21 +445,36 @@ async function getActiveStaffNames(staffRole) {
 
 // Display names: a real name shown in front of the machine-number name (e.g. "Ayesha (M1)").
 // Stored in staff.display_name (ALTER TABLE staff ADD COLUMN IF NOT EXISTS display_name text).
+// Release 145 (Automation #60): a display name equal to the person's own name ("ALAUDIN" for ALAUDIN, any case / spacing) means NO display name, and
+// copies of " (Name)" stuck on the end (left by the old on-screen repeat loop) are dropped: "ALAUDIN (ALAUDIN) (ALAUDIN)" -> "" , "Ayesha (M1)" -> "Ayesha".
+// Used when saving (doSetDisplayName), when renaming (doRenameStaff) and when reading (getDisplayNames), so a bad value already stored is never served.
+function dnNorm_(s) { return String(s == null ? '' : s).replace(/\s+/g, ' ').trim().toLowerCase(); }
+function dnClean_(name, dn) {
+  let v = String(dn == null ? '' : dn).replace(/\s+/g, ' ').trim();
+  const key = String(name == null ? '' : name).replace(/\s+/g, ' ').trim();
+  if (!v || !key) return v;
+  v = v.replace(new RegExp('(?:\\s*\\(\\s*' + key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/ /g, '\\s+') + '\\s*\\))+$', 'i'), '').trim();
+  return dnNorm_(v) === dnNorm_(key) ? '' : v;
+}
 async function getDisplayNames() {
   try {
     const rows = (await sbFetch('GET', 'staff?select=id,name,display_name&active=eq.true&display_name=not.is.null')) || [];
     const byName = {}, byId = {};
-    rows.forEach(r => { if (r.display_name) { byName[r.name] = r.display_name; byId[r.id] = r.display_name; } });
+    rows.forEach(r => { const d = dnClean_(r.name, r.display_name); if (d) { byName[r.name] = d; byId[r.id] = d; } });
     return { byName, byId };
   } catch (e) { return { byName: {}, byId: {} }; }
 }
 async function doSetDisplayName(params) {
   const id = parseInt(params.id, 10);
-  const dn = (params.displayName || '').toString().trim();
+  const raw = (params.displayName || '').toString().trim();
   if (!id) return { success: false, error: 'Invalid id.' };
+  let rec = null;
+  try { const rows = await sbFetch('GET', `staff?select=id,name&id=eq.${id}&limit=1`); rec = rows && rows[0]; } catch (e) {}
+  if (!rec) return { success: false, error: 'Not found.' };
+  const dn = dnClean_(rec.name, raw);
   try { await sbUpdate('staff', id, { display_name: dn || null }); }
   catch (e) { return { success: false, error: 'Could not save — run the SQL line: ALTER TABLE staff ADD COLUMN IF NOT EXISTS display_name text;' }; }
-  return { success: true, displayName: dn };
+  return { success: true, displayName: dn, sameAsName: !!raw && !dn };
 }
 async function doGetRoster() {
   const [masters, tailors, designers, patternmasters, sampleMachEmb, sampleHandEmb, handEmbWorkers] = await Promise.all([
@@ -707,13 +722,19 @@ async function doRenameStaff(params) {
   const dup = await sbFetch('GET', `staff?select=id&role=eq.${rec.role}&name=eq.${encodeURIComponent(newName)}&active=eq.true&limit=1`);
   if (dup && dup.length) return { success: false, error: 'That name is already on the list.' };
   await sbUpdate('staff', id, { name: newName });
+  // Release 145 (Automation #60): renamed TO their display name (e.g. M1 "ALAUDIN" renamed to ALAUDIN) -> the display name is now redundant: cleared.
+  let displayCleared = false;
+  try {
+    const d = await sbFetch('GET', `staff?select=id,display_name&id=eq.${id}&limit=1`), cur = d && d[0] && d[0].display_name;
+    if (cur && !dnClean_(newName, cur)) { await sbUpdate('staff', id, { display_name: null }); displayCleared = true; }
+  } catch (e) {}
   const failed = [];
   for (const [table, col] of (RENAME_CASCADE[rec.role] || [])) {
     try {
       await sbFetch('PATCH', `${table}?${col}=eq.${encodeURIComponent(rec.name)}`, { [col]: newName }, { Prefer: 'return=minimal' });
     } catch (e) { failed.push(table + '.' + col); }
   }
-  return { success: true, oldName: rec.name, newName, role: rec.role, failed };
+  return { success: true, oldName: rec.name, newName, role: rec.role, failed, displayCleared };
 }
 
 async function doReorderStaff(params) {
