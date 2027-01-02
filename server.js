@@ -320,7 +320,8 @@ const ROLE_PERMISSIONS = {
   ],
   // Order embroidery desks: scan to receive, scan to start the timer, then
   // pause / finish / return. Each role is locked to its own kind server-side.
-  handemb: ['getOrders', 'getOrder', 'getOrderByOrderNo', 'getOrderTimeline', 'orderNotesList', 'getSamples', 'receiveSampleEmb', 'embReceive', 'embAssignWorker', 'embStart', 'embPause', 'embResume', 'embFinish', 'embReturn', 'handPartsList', 'handPartStart', 'handPartPause', 'handPartResume', 'handPartFinish', 'handSplit', 'handPartAdd', 'handPartReassign', 'handPartRemove'],
+  handemb: ['getOrders', 'getOrder', 'getOrderByOrderNo', 'getOrderTimeline', 'orderNotesList', 'getSamples', 'receiveSampleEmb', 'embReceive', 'embAssignWorker', 'embStart', 'embPause', 'embResume', 'embFinish', 'embReturn', 'handPartsList', 'handPartStart', 'handPartPause', 'handPartResume', 'handPartFinish', 'handSplit', 'handPartAdd', 'handPartReassign', 'handPartRemove',
+    'fpx'],   // Automation #71: Purchasing (materials by the kilo) — only the hand-embroidery DESK (Akil), checked in doFpx; workers are refused
   driver: ['getOrder', 'getOrderByOrderNo', 'driverList', 'driverPickup'],
   machemb: ['getOrders', 'getOrder', 'getOrderByOrderNo', 'getOrderTimeline', 'orderNotesList', 'getSamples', 'receiveSampleEmb', 'embReceive', 'embReceiveBatch', 'embBatch', 'abdBatches', 'embStart', 'embPause', 'embResume', 'embFinish', 'embReturn'],
   designer: ['getSamples', 'addSample', 'getSampleRefImage', 'setSampleRefImage'],   // Release 129 (Automation #32): + reference picture view / add-replace-remove (own samples only, checked server-side)
@@ -1625,7 +1626,7 @@ async function slipRegIssue(s, ded) {
     lines: ded.map(l => ({ fabricId: l.fabricId, qty: l.qty, component: l.component || 'fabric', material: slipName(l), unit: l.unit })) };
   const ctl = new AbortController(); const t = setTimeout(() => ctl.abort(), 25000);
   try {
-    const r = await fetch(base + (base.includes('?') ? '&' : '?') + new URLSearchParams({ resource: 'reservations', action: 'issue_custom' }), { method: 'POST', signal: ctl.signal, headers: { 'Content-Type': 'application/json', Accept: 'application/json' }, body: JSON.stringify(body) });
+    const r = await fetch(base + (base.includes('?') ? '&' : '?') + new URLSearchParams({ resource: 'reservations', action: 'issue_custom' }), { method: 'POST', signal: ctl.signal, headers: fabRegKeyHeaders({ 'Content-Type': 'application/json', Accept: 'application/json' }), body: JSON.stringify(body) });
     const j = await r.json().catch(() => null);
     if (!j) return { ok: false, error: 'The Fabric & SKU register answered with something unreadable (HTTP ' + r.status + ').', network: true };
     if (j.alreadyIssued) return { ok: true, alreadyIssued: true, lines: j.lines || [] };
@@ -2480,6 +2481,7 @@ async function routeActionInner(action, params) {
     case 'abdBatches': return { success: true, batches: (await cfgGet('abd_batches')) || {} };
     case 'embUndoFinish': return doEmbUndoFinish(params);
     case 'fabricStockList': return doFabricStockList(params);
+    case 'fpx': return doFpx(params);   // Automation #71: Purchasing section → Fabric Register resource=fp
     case 'setSkuFabric': return doSetSkuFabric(params);
     case 'skuLineSet': case 'skuLineRemove': case 'skuConfirm': return doSkuLineEdit(action, params);   // Release 104
     case 'embExtraFabric': return doEmbExtraFabric(params);
@@ -2740,7 +2742,7 @@ async function doGetFabricInventory() {
   if (_fabInvCache.data && Date.now() - _fabInvCache.at < 60000) return _fabInvCache.data;
   try {
     const ctl = new AbortController(); const t = setTimeout(() => ctl.abort(), 20000);
-    const r = await fetch(base + (base.includes('?') ? '&' : '?') + 'resource=all', { signal: ctl.signal });
+    const r = await fetch(base + (base.includes('?') ? '&' : '?') + 'resource=all', { signal: ctl.signal, headers: fabRegKeyHeaders() });
     clearTimeout(t);
     const j = await r.json();
     const stock = {};
@@ -3920,11 +3922,64 @@ async function doEmbUndoFinish(params) {
 
 // ---- Extra embroidered fabric that comes back from Abdullah → stock in the Fabric & SKU register ----
 function fabRegBase() { return (process.env.FABRIC_REGISTER_URL || 'https://hakayah.com/fab/api.php').trim(); }
+// Automation #68: the Register's server key (Render env FAB_API_KEY) on every Register call; no header while it is not set, so nothing changes before the key is deployed
+function fabRegKeyHeaders(h) { const k = String(process.env.FAB_API_KEY || '').trim(); return k ? Object.assign({}, h || {}, { 'X-Fab-Key': k }) : (h || {}); }
+// ---- Automation #71: Purchasing in the tracker (Akil = hand-embroidery desk asks for materials by the kilo; the admin = the
+// production decider: Can wait / Suggest / Send back when Alex asks to reduce). The browser never talks to the Register: this
+// server calls resource=fp with the server key (FAB_API_KEY, Render env) and X-Fab-User = the person + purchasing roles taken
+// from the SESSION (never from the browser). The Register checks every permission again and strips money from anyone without
+// the prices permission; this server strips it a second time. A call is never sent without a person (a key alone = full access).
+const FPX_OPS = {   // op -> [method, purchasing roles that may ask for it here]
+  me: ['GET', ['kilo', 'production']], todo: ['GET', ['kilo', 'production']], notice_seen: ['POST', ['kilo', 'production']],
+  kilo_list: ['GET', ['kilo', 'production']], kilo_get: ['GET', ['kilo', 'production']], kilo_create: ['POST', ['kilo', 'production']], kilo_cancel: ['POST', ['kilo', 'production']],
+  po_list: ['GET', ['production']], po_get: ['GET', ['production']], po_log: ['GET', ['production']], reduce: ['GET', ['production']], suggest: ['GET', ['production']],
+  reduce_set: ['POST', ['production']], send_back: ['POST', ['production']]
+};
+const FPX_MONEY = /price|amount|cost|total|paid|credit|money|billed|payment|^reserve(Pct)?$/i;
+function fpxStrip(d) {
+  if (Array.isArray(d)) return d.map(fpxStrip);
+  if (!d || typeof d !== 'object') return d;
+  const o = {}; for (const k of Object.keys(d)) { if (FPX_MONEY.test(k) && k !== 'billCount' && k !== 'pricesHidden') continue; o[k] = fpxStrip(d[k]); } return o;
+}
+async function fpxRolesOf(params) {
+  const role = (params.role || '').toString(), name = (params.authenticatedName || '').toString().trim();
+  if (role === 'admin') return { name: name || 'Tracker admin', roles: ['production', 'kilo'] };   // the decider = tracker admin (+ may ask for kilo materials)
+  if (role === 'handemb' && name) {
+    const desk = await getActiveStaffNames('handemb').catch(() => []);   // staff.role = 'handemb' exactly (the desk); workers log in as handemb too but are 'handembworker'
+    if (desk.indexOf(name) !== -1) return { name, roles: ['kilo'] };
+  }
+  return null;
+}
+async function doFpx(params) {
+  const op = (params.op || '').toString();
+  const spec = Object.prototype.hasOwnProperty.call(FPX_OPS, op) ? FPX_OPS[op] : null;
+  if (!spec) return { success: false, error: 'Unknown purchasing action.' };
+  const who = await fpxRolesOf(params);
+  if (!who) return { success: false, error: 'Purchasing is for the hand-embroidery desk and the admin.' };
+  if (!spec[1].some(r => who.roles.indexOf(r) !== -1)) return { success: false, error: 'You do not have access to this.' };
+  const key = String(process.env.FAB_API_KEY || '').trim();
+  if (!key) return { success: false, error: 'Purchasing is not connected to the Fabric Register yet (FAB_API_KEY is not set on the tracker server).' };
+  const q = { resource: 'fp', action: op };
+  const inQ = params.q && typeof params.q === 'object' ? params.q : {};
+  for (const k of ['po', 'kilo', 'status', 'id']) if (inQ[k] !== undefined && inQ[k] !== null && inQ[k] !== '') q[k] = String(inQ[k]).slice(0, 60);
+  const base = fabRegBase();
+  const user = Buffer.from(JSON.stringify({ id: 0, name: who.name.slice(0, 80), roles: who.roles })).toString('base64');
+  const ctl = new AbortController(); const t = setTimeout(() => ctl.abort(), 25000);
+  let r, j = null;
+  try {
+    r = await fetch(base + (base.includes('?') ? '&' : '?') + new URLSearchParams(q), { method: spec[0], signal: ctl.signal, headers: fabRegKeyHeaders({ 'Content-Type': 'application/json', Accept: 'application/json', 'X-Fab-User': user }), body: spec[0] === 'POST' ? JSON.stringify(params.body && typeof params.body === 'object' ? params.body : {}) : undefined });
+    j = await r.json().catch(() => null);
+  } catch (e) { return { success: false, error: 'The Fabric Register did not answer. Nothing was changed — try again.' }; }
+  finally { clearTimeout(t); }
+  if (!j) return { success: false, error: 'The Fabric Register answered with something unreadable (HTTP ' + (r && r.status) + ').' };
+  if (!r.ok || j.error) return { success: false, error: (j.error || ('Fabric Register error ' + r.status)).toString(), status: r.status };
+  return { success: true, data: who.roles.indexOf('production') !== -1 ? j : fpxStrip(j) };   // the decider sees cost on Reduce (Register 'prices'); Akil (kilo) never sees money
+}
 async function fabRegCall(method, query, body) {
   const base = fabRegBase();
   const ctl = new AbortController(); const t = setTimeout(() => ctl.abort(), 20000);
   try {
-    const r = await fetch(base + (base.includes('?') ? '&' : '?') + new URLSearchParams(query), { method, signal: ctl.signal, headers: { 'Content-Type': 'application/json', Accept: 'application/json' }, body: body ? JSON.stringify(body) : undefined });
+    const r = await fetch(base + (base.includes('?') ? '&' : '?') + new URLSearchParams(query), { method, signal: ctl.signal, headers: fabRegKeyHeaders({ 'Content-Type': 'application/json', Accept: 'application/json' }), body: body ? JSON.stringify(body) : undefined });
     const j = await r.json().catch(() => null);
     if (!r.ok || !j || j.error) throw new Error((j && j.error) || ('HTTP ' + r.status));
     return j;
