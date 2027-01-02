@@ -786,8 +786,10 @@ app.use(
 // Env: TELEGRAM_BOT_TOKEN (required), TELEGRAM_WEBHOOK_SECRET (optional).
 // ============================================================
 const TG_TOKEN = process.env.TELEGRAM_BOT_TOKEN || '';
-const TG_SECRET = process.env.TELEGRAM_WEBHOOK_SECRET ||
-  (TG_TOKEN ? crypto.createHash('sha256').update('tg|' + TG_TOKEN).digest('hex').slice(0, 24) : '');
+function tgSecretFor(token, explicit) {   // Release 147: shared by the webhook route and the self-registration below
+  return explicit || (token ? crypto.createHash('sha256').update('tg|' + token).digest('hex').slice(0, 24) : '');
+}
+const TG_SECRET = tgSecretFor(TG_TOKEN, process.env.TELEGRAM_WEBHOOK_SECRET);
 function tgParseSku(text) {
   const m = /SKU\s*[:#\-]?\s*([A-Za-z0-9][A-Za-z0-9._\/\-]*)/i.exec(String(text || ''));
   return m ? m[1].toUpperCase() : '';
@@ -795,7 +797,26 @@ function tgParseSku(text) {
 // A replaced picture must replace, not add:
 //  - editing a photo in Telegram (same message) swaps that image;
 //  - posting a new photo / album for a SKU removes that SKU's older photos.
-async function tgHandleMessage(msg, edited) {
+// Release 147 (Automation #69): the caption on Telegram is the truth, also when it is EDITED.
+//  - A post = one single photo, or one album (media_group_id). The caption SKU applies to the whole post: album pictures
+//    without a caption take the album's SKU, also when the captioned picture arrives after them.
+//  - Caption edited A -> B: the whole post (all album pictures) moves to B and becomes B's current photo - B's other rows
+//    are removed (same rule as a new post), A no longer shows it.
+//  - Caption edited to no SKU: the post's rows stay stored (caption kept) with sku = NULL, so the tracker stops showing
+//    them; a later edit that adds a SKU again brings the whole post back under that SKU.
+//  - Edited post the bot never received: stored as a new post under the caption SKU (how a missed post is pulled in).
+//  - The same photo (file_unique_id) reposted / forwarded: the one row moves to the new post's SKU - never a duplicate.
+//  - Edited media (same message, new photo): the row's picture is swapped, the image cache is cleared.
+// Updates are applied one at a time (album pictures arrive as separate, overlapping webhook calls).
+let tgSkuQueue = Promise.resolve();
+function tgHandleMessage(msg, edited) {
+  const run = () => tgApplySkuPhoto(msg, !!edited);
+  const p = tgSkuQueue.then(run, run);
+  tgSkuQueue = p.catch(() => {});
+  return p;
+}
+async function tgSkuRows(q) { try { return (await sbFetch('GET', q)) || []; } catch (e) { return null; } }   // null = query refused
+async function tgApplySkuPhoto(msg, edited) {
   if (!msg) return;
   let fileId = '', uniq = '';
   if (msg.photo && msg.photo.length) {
@@ -804,43 +825,68 @@ async function tgHandleMessage(msg, edited) {
     fileId = msg.document.file_id; uniq = msg.document.file_unique_id;
   }
   if (!fileId) return;
+  const enc = encodeURIComponent;
   const caption = msg.caption || '';
-  const group = msg.media_group_id ? String(msg.media_group_id) : '';
   const key = msg.chat && msg.message_id != null ? msg.chat.id + ':' + msg.message_id : '';
-  let sku = tgParseSku(caption);
-  if (!sku && group) {
-    const g = await sbFetch('GET', `sku_images?media_group_id=eq.${encodeURIComponent(group)}&sku=not.is.null&select=sku&limit=1`);
-    if (g && g[0]) sku = g[0].sku;
-  }
-  // 1) Edited message: swap the picture on the row that came from this exact message.
+  // The row that came from this exact message, and the row that already holds this exact photo.
+  let byMsg = null, msgCol = true;
   if (key) {
-    let ex = null;
-    try { ex = await sbFetch('GET', `sku_images?tg_msg=eq.${encodeURIComponent(key)}&select=id,sku&limit=1`); } catch (e) { ex = null; }
-    if (ex && ex[0]) {
-      const patch = { file_id: fileId, file_unique_id: uniq, caption: caption || null };
-      if (sku) patch.sku = sku;
-      try { await sbFetch('PATCH', `sku_images?id=eq.${ex[0].id}`, patch, { Prefer: 'return=minimal' }); }
-      catch (e) { await sbFetch('DELETE', `sku_images?file_unique_id=eq.${encodeURIComponent(uniq)}&id=neq.${ex[0].id}`, undefined, { Prefer: 'return=minimal' }); await sbFetch('PATCH', `sku_images?id=eq.${ex[0].id}`, patch, { Prefer: 'return=minimal' }); }
-      skuImgCache.delete(ex[0].id);
-      return;
+    const r = await tgSkuRows(`sku_images?tg_msg=eq.${enc(key)}&select=id,sku,caption,media_group_id&order=id.asc&limit=1`);
+    if (r === null) msgCol = false; else byMsg = r[0] || null;      // null: tg_msg column not added -> match by photo only
+  }
+  const u = uniq ? await tgSkuRows(`sku_images?file_unique_id=eq.${enc(uniq)}&select=id,sku,caption,media_group_id&limit=1`) : [];
+  const byUniq = (u && u[0]) || null;
+  const target = byMsg || byUniq;
+  const group = msg.media_group_id ? String(msg.media_group_id) : (edited && target && target.media_group_id ? String(target.media_group_id) : '');
+  // Which SKU this picture belongs to now.
+  const own = tgParseSku(caption);
+  let sku = own, postWide = !!own;                                   // postWide: this caption decides for the whole album
+  if (!own) {
+    const carrier = !!(target && tgParseSku(target.caption || ''));    // this message carried the post's SKU before the edit
+    if (edited && (carrier || !group)) { sku = ''; postWide = true; }  // SKU removed from the caption -> post leaves the tracker
+    else if (group) {
+      const g = await tgSkuRows(`sku_images?media_group_id=eq.${enc(group)}&sku=not.is.null&select=sku&order=id.desc&limit=1`);
+      sku = (g && g[0] && g[0].sku) || '';
     }
   }
-  // 2) New picture.
-  const row = { sku: sku || null, file_id: fileId, file_unique_id: uniq, media_group_id: group || null, caption: caption || null };
-  let saved = null;
-  try { saved = await sbFetch('POST', 'sku_images?on_conflict=file_unique_id', Object.assign({ tg_msg: key || null }, row), { Prefer: 'resolution=merge-duplicates,return=representation' }); }
-  catch (e) { saved = await sbFetch('POST', 'sku_images?on_conflict=file_unique_id', row, { Prefer: 'resolution=merge-duplicates,return=representation' }); } // tg_msg column not added yet
-  const newId = saved && saved[0] && saved[0].id;
-  if (sku && group) {
-    await sbFetch('PATCH', `sku_images?media_group_id=eq.${encodeURIComponent(group)}&sku=is.null`, { sku }, { Prefer: 'return=minimal' });
+  if (!target && edited && !sku) return;                             // an edit of a post we never had, still without SKU: nothing to show
+  const row = { file_id: fileId, file_unique_id: uniq, media_group_id: group || null, caption: caption || null };
+  const keepSku = !sku && !edited && !!target;                       // a repost without any SKU does not take the photo away from its SKU
+  if (!keepSku) row.sku = sku || null;
+  let id, changed = !target || (!keepSku && (target.sku || '') !== sku);
+  if (target) {
+    id = target.id;
+    if (byMsg && byUniq && byUniq.id !== byMsg.id) {                 // the new picture was already stored on another row: this message wins
+      await sbFetch('DELETE', `sku_images?id=eq.${byUniq.id}`, undefined, { Prefer: 'return=minimal' });
+      skuImgCache.delete(byUniq.id);
+    }
+    await sbFetch('PATCH', `sku_images?id=eq.${id}`, msgCol && key ? Object.assign({ tg_msg: key }, row) : row, { Prefer: 'return=minimal' });
+  } else {
+    const ins = Object.assign({ sku: null }, row);
+    const saved = await sbFetch('POST', 'sku_images?on_conflict=file_unique_id', msgCol && key ? Object.assign({ tg_msg: key }, ins) : ins, { Prefer: 'resolution=merge-duplicates,return=representation' });
+    id = saved && saved[0] && saved[0].id;
   }
-  // 3) This post replaces the SKU's older photos (anything earlier that is not part of this same album).
-  if (sku && newId) {
-    let q = `sku_images?sku=eq.${encodeURIComponent(sku)}&id=lt.${newId}`;
-    if (group) q += `&or=(media_group_id.is.null,media_group_id.neq.${encodeURIComponent(group)})`;
+  if (id) skuImgCache.delete(id);                                    // picture swapped or moved: never serve the old cached image
+  // The caption decides for the whole album: move (or clear) the other pictures of this post too.
+  if (group && postWide) {
+    const sibs = (await tgSkuRows(`sku_images?media_group_id=eq.${enc(group)}&select=id,sku`)) || [];
+    const move = sibs.filter(r => r.id !== id && (r.sku || '') !== sku);
+    if (move.length) {
+      await sbFetch('PATCH', `sku_images?id=in.(${move.map(r => r.id).join(',')})`, { sku: sku || null }, { Prefer: 'return=minimal' });
+      move.forEach(r => skuImgCache.delete(r.id));
+      changed = true;
+    }
+  }
+  // This post is now the SKU's current photo: remove the SKU's other photos (anything that is not part of this post).
+  // A new post always does this; an edit only when it moved the post to this SKU (a typo fix on an old post keeps newer ones).
+  if (sku && id && (!edited || changed)) {
     try {
-      const old = (await sbFetch('GET', q + '&select=id')) || [];
-      if (old.length) { await sbFetch('DELETE', q, undefined, { Prefer: 'return=minimal' }); old.forEach(o => skuImgCache.delete(o.id)); }
+      const old = (await tgSkuRows(`sku_images?sku=eq.${enc(sku)}&select=id,media_group_id`)) || [];
+      const drop = old.filter(r => r.id !== id && !(group && r.media_group_id === group));
+      if (drop.length) {
+        await sbFetch('DELETE', `sku_images?id=in.(${drop.map(r => r.id).join(',')})`, undefined, { Prefer: 'return=minimal' });
+        drop.forEach(r => skuImgCache.delete(r.id));
+      }
     } catch (e) { console.error('telegram replace:', e.message); }
   }
 }
@@ -858,6 +904,38 @@ app.post('/telegram/:secret', async (req, res) => {
     await tgHandleMessage(u.channel_post || u.message || u.edited_channel_post || u.edited_message, edited);
   } catch (e) { console.error('telegram webhook:', e.message); }
 });
+// Release 147 (Automation #69): the server registers its own Telegram webhook on start-up, so edited posts
+// (edited_channel_post / edited_message) are always delivered. Production only: TELEGRAM_BOT_TOKEN and RENDER_EXTERNAL_URL
+// (set by Render) must both be present - local / dev never registers. Opt out with TELEGRAM_WEBHOOK_AUTOREGISTER=0.
+// Never logs the token, the secret or the webhook URL. A failure is a warning only (one retry 30 s later); start-up never waits.
+const TG_WEBHOOK_UPDATES = ['message', 'edited_message', 'channel_post', 'edited_channel_post', 'callback_query'];
+async function tgRegisterWebhook(opts) {
+  const o = opts || {}, env = o.env || process.env, doFetch = o.fetch || fetch, log = o.log || console;
+  const retryMs = o.retryMs != null ? o.retryMs : 30000;
+  const token = String(env.TELEGRAM_BOT_TOKEN || '').trim();
+  const base = String(env.RENDER_EXTERNAL_URL || '').trim().replace(/\/+$/, '');
+  if (!token || !base) return { skipped: 'not production' };
+  if (/^(0|false|off|no)$/i.test(String(env.TELEGRAM_WEBHOOK_AUTOREGISTER || '').trim())) {
+    log.log('Telegram webhook auto-registration is off (TELEGRAM_WEBHOOK_AUTOREGISTER).');
+    return { skipped: 'opt-out' };
+  }
+  const secret = tgSecretFor(token, env.TELEGRAM_WEBHOOK_SECRET);
+  const body = { url: base + '/telegram/' + secret, allowed_updates: TG_WEBHOOK_UPDATES, drop_pending_updates: false };
+  const clean = s => [token, secret, base].reduce((t, x) => (x ? t.split(x).join('***') : t), String(s || '')).slice(0, 200);
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    try {
+      const r = await doFetch(`https://api.telegram.org/bot${token}/setWebhook`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+      const j = await r.json().catch(() => null);
+      if (j && j.ok) { log.log('Telegram webhook registered (updates: ' + TG_WEBHOOK_UPDATES.join(', ') + ').'); return { ok: true, attempts: attempt }; }
+      throw new Error((j && j.description) || ('HTTP ' + r.status));
+    } catch (e) {
+      log.warn('Telegram webhook auto-registration failed (attempt ' + attempt + ' of 2): ' + clean(e && e.message));
+      if (attempt < 2) await new Promise(res => setTimeout(res, retryMs));
+    }
+  }
+  return { ok: false };
+}
+if (require.main === module) setTimeout(() => { tgRegisterWebhook().catch(() => {}); }, 3000);
 
 // ============================================================
 // ORDER-SLIP BOT (Release 112)
